@@ -51,7 +51,15 @@ var webPorts = map[int]bool{
 }
 
 // maxDiscoverPorts 限制上报的服务数量，避免一次心跳塞进过多噪声端口。
-const maxDiscoverPorts = 40
+//
+// 200 而不是 40：40 的时候，候选是按"常见端口优先、再按端口号升序"截断的，
+// 于是 33001 / 50052 / 19876 这类高位端口根本轮不到被探测 —— 用户明明在跑，
+// 面板里却找不到。（2026-11-30 实测：本机 48 个监听端口只上报了 20 个。）
+const maxDiscoverPorts = 200
+
+// maxHTTPProbe 限制 HTTP 指纹的次数。指纹要真发请求（单次最多 800ms），
+// 因此只对最靠前的若干端口做，其余按置信度 1 上报，保证心跳不被拖慢。
+const maxHTTPProbe = 48
 
 // osListenPort 是操作系统层枚举到的一个监听端口。
 // PID 只在能拿到时填写（Windows），用于过滤系统进程并给服务起更可读的名字。
@@ -90,20 +98,19 @@ var systemProcs = map[string]bool{
 func ProbeLocalServices() []shared.DiscoveredService {
 	// key: 端口；value: 该端口的持有进程名（拿不到为空）
 	candidate := map[int]string{}
-	for port := range commonServices {
-		candidate[port] = ""
-	}
+	// fromOS 标记"操作系统枚举到、确实在 LISTEN"的端口。
+	//
+	// 这些端口不需要再拨一次 TCP 去确认——省下的时间正好用来扩大覆盖范围，
+	// 让高位端口也能进入候选，而不是被 40 条预算挤掉。
+	fromOS := map[int]bool{}
+
 	for _, lp := range listenPortsFromOS() {
 		if lp.Port <= 0 || lp.Port > 65535 {
 			continue
 		}
-		if _, named := commonServices[lp.Port]; named {
-			continue // 常见端口已入候选，无需进程名
-		}
 		name := ""
 		if lp.PID > 0 {
-			// PID 4 = System（SMB/RPC 等内核态套接字），OpenProcess 通常查不到名字，
-			// 不显式排除就会以「服务(端口445)」的形式冒出来。
+			// PID 4 = System（SMB/RPC 等内核态套接字），名字通常也查不到。
 			if lp.PID <= 4 {
 				continue
 			}
@@ -114,15 +121,27 @@ func ProbeLocalServices() []shared.DiscoveredService {
 		}
 		if _, ok := candidate[lp.Port]; !ok {
 			candidate[lp.Port] = name
+			fromOS[lp.Port] = true
 		}
 	}
 
-	// 排序：常见端口优先，其次按端口号。再截断到预算内。
+	// 常见端口表只用来"补名字"，不能覆盖 OS 的真实结果。
+	for port, name := range commonServices {
+		if _, ok := candidate[port]; ok {
+			continue
+		}
+		candidate[port] = name
+	}
+
+	// 排序：真实监听优先，其次常见端口，最后按端口号。
 	ports := make([]int, 0, len(candidate))
 	for p := range candidate {
 		ports = append(ports, p)
 	}
 	sort.Slice(ports, func(i, j int) bool {
+		if fromOS[ports[i]] != fromOS[ports[j]] {
+			return fromOS[ports[i]]
+		}
 		_, ci := commonServices[ports[i]]
 		_, cj := commonServices[ports[j]]
 		if ci != cj {
@@ -139,22 +158,42 @@ func ProbeLocalServices() []shared.DiscoveredService {
 		open  bool
 		isWeb bool
 	}
-	// 并发探测：串行 40 个端口 × (250ms + 800ms) 会明显拖慢心跳。
 	results := make([]probe, len(ports))
-	sem := make(chan struct{}, 16)
+	sem := make(chan struct{}, 32)
 	var wg sync.WaitGroup
 	for i, p := range ports {
+		if fromOS[p] {
+			results[i] = probe{port: p, open: true}
+			continue
+		}
 		wg.Add(1)
 		go func(i, p int) {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			if !tcpOpen("127.0.0.1", p, 250*time.Millisecond) {
-				results[i] = probe{port: p}
-				return
-			}
-			results[i] = probe{port: p, open: true, isWeb: looksLikeHTTP(p)}
+			results[i] = probe{port: p, open: tcpOpen("127.0.0.1", p, 250*time.Millisecond)}
 		}(i, p)
+	}
+	wg.Wait()
+
+	// HTTP 指纹：只做最靠前的 maxHTTPProbe 个已开放端口，并发执行。
+	openIdx := make([]int, 0, len(results))
+	for i := range results {
+		if results[i].open {
+			openIdx = append(openIdx, i)
+		}
+	}
+	if len(openIdx) > maxHTTPProbe {
+		openIdx = openIdx[:maxHTTPProbe]
+	}
+	for _, i := range openIdx {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			results[i].isWeb = looksLikeHTTP(results[i].port)
+		}(i)
 	}
 	wg.Wait()
 

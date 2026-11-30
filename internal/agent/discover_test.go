@@ -48,3 +48,24 @@ func TestProbeLocalServicesDetectsListener(t *testing.T) {
 		t.Fatalf("期望探测到端口 %d，实际: %+v", port, svcs)
 	}
 }
+
+// 高位端口必须能被发现。
+//
+// 回归背景（2026-11-30）：候选按"常见端口优先、再按端口号升序"截断到 40 条，
+// 于是 33001 / 50052 这类端口永远进不了候选，用户明明在跑，面板里却找不到。
+// 用系统分配的临时端口复现这一场景。
+func TestProbeFindsHighPortService(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Skipf("无法监听: %v", err)
+	}
+	defer ln.Close()
+	port := ln.Addr().(*net.TCPAddr).Port
+
+	for _, s := range ProbeLocalServices() {
+		if s.Port == port {
+			return
+		}
+	}
+	t.Fatalf("正在监听的端口 %d 未被探测到（候选截断回归）", port)
+}
