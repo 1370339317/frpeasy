@@ -110,7 +110,10 @@ public class AgentService extends Service {
                 .setSmallIcon(android.R.drawable.stat_sys_upload)
                 .setOngoing(true)
                 .setContentIntent(pi)
-                .addAction(new Notification.Action.Builder(null, "停止", psi).build());
+                .addAction(new Notification.Action.Builder(
+                        android.graphics.drawable.Icon.createWithResource(
+                                this, android.R.drawable.ic_menu_close_clear_cancel),
+                        "停止", psi).build());
         startForeground(NOTIF_ID, b.build());
     }
 

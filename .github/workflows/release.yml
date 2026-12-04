@@ -77,6 +77,7 @@ jobs:
       # APK 也输出到 bin/frpeasy-* ，这样下面发布 Release 的文件通配符会自动带上它。
       - name: 准备 agent（Android）
         run: |
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a android/app/src/main/jniLibs/armeabi-v7a
           A64=bin/frpeasy-agent-linux-arm64
           A32=bin/frpeasy-agent-linux-arm
           test -f "$A64" || { echo "缺少 $A64"; ls -la bin; exit 1; }
