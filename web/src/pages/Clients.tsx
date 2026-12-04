@@ -492,6 +492,8 @@ export function Clients() {
 
   // 安装命令只有一个版本：源顺序由面板设置决定、每轮下发，
   // 装完改设置就生效 —— 所以命令里不再有"从哪儿取"这个选项。
+  // 安卓安装入口：用当前访问源拼，反代/域名访问下也一定是用户能打开的那个地址。
+  const androidSetupUrl = `${window.location.origin}/android/setup`
   const cmd = install[kind] || '加载中…'
   const unCmd = uninstall[kind] || '加载中…'
   // 常规刷新交给 store 里的全局轮询（5 秒）；这里只处理一种例外：
@@ -598,6 +600,29 @@ export function Clients() {
         desc="客户端在线时更省事：点下面卡片上的「卸载」，面板会通知它自己清理；离线或用不了面板时，复制这条命令到那台机器执行"
         actions={<Tabs value={kind} onChange={setKind} items={TABS} />}
       >
+        {kind === 'android' && (
+          <div className="mb-3 rounded-[10px] border border-border2 bg-chip p-3">
+            <div className="mb-1 text-[12.5px] font-semibold text-fg">手机 / 车机：图形界面安装（推荐）</div>
+            <div className="mb-2 text-[11.5px] leading-[1.6] text-dim">
+              在手机浏览器打开下面这个地址：① 下载 APK；② 回到页面点「打开并自动配置」，
+              面板地址与令牌会自动填好，只需点开始。不需要终端、不需要 adb、不需要 root。
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <code className="min-w-0 flex-1 break-all rounded bg-pre px-2 py-1 font-mono text-[11.5px] text-fg">
+                {androidSetupUrl}
+              </code>
+              <Button
+                size="sm"
+                onClick={async () => {
+                  const r = await copyWithHint(androidSetupUrl, null, '已复制安卓安装地址')
+                  toast(r.msg, r.kind)
+                }}
+              >
+                复制地址
+              </Button>
+            </div>
+          </div>
+        )}
         <Pre ref={uninstallRef} selectAll>
           {unCmd}
         </Pre>

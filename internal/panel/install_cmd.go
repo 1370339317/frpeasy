@@ -313,6 +313,9 @@ func (p *Panel) installCommandFields(r *http.Request) map[string]any {
 		"instance_key":            key,
 		"instance_dir":            "%ProgramData%\\" + dirName,
 		"instance_task":           taskName,
+		// 安卓图形客户端入口：一个地址同时给下载与深链预填，界面上直接复制/转成二维码
+		"android_setup_url": p.androidSetupURL(r),
+		"android_apk_url":   p.androidApkURL(),
 	}
 }
 
