@@ -1,0 +1,47 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'com.frpeasy.agent'
+    compileSdk 34
+
+    defaultConfig {
+        applicationId "com.frpeasy.agent"
+        minSdk 24
+        targetSdk 34
+        versionCode 1
+        versionName "1.0"
+        ndk {
+            // 只打包真正需要的 ABI：每个 .so 都是一份完整的 Go agent（约 9MB）
+            abiFilters 'arm64-v8a', 'armeabi-v7a'
+        }
+    }
+
+    buildTypes {
+        release {
+            // 侧载分发（面板下载），不追求商店签名；用 debug 证书保证可安装且无需人工配置。
+            // 换正式证书只需在 CI 里注入 keystore 并替换这里的 signingConfig。
+            signingConfig signingConfigs.debug
+            minifyEnabled false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    // agent 以 lib*.so 形式打包，运行时从 nativeLibraryDir 执行。
+    // 必须 extractNativeLibs=true：Android 10+ 禁止从 app 数据目录 exec，
+    // 只有 nativeLibraryDir 里的文件是可执行的。
+    packagingOptions {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
+}
+
+dependencies {
+    implementation 'androidx.appcompat:appcompat:1.6.1'
+}

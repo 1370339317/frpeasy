@@ -1,0 +1,245 @@
+package com.frpeasy.agent;
+
+import android.app.Activity;
+import android.content.Intent;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.PowerManager;
+import android.provider.Settings;
+import android.text.InputType;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.Button;
+import android.widget.CheckBox;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import java.util.List;
+
+/**
+ * 图形界面：填面板地址与安装令牌 → 启动 → 前台服务常驻。
+ *
+ * 面向不熟悉命令行的用户：不需要装终端、不需要敲命令，也不依赖 root。
+ * 支持深链预填（frpeasy://setup?server=...&token=...），面板可以生成二维码直接扫码。
+ */
+public class MainActivity extends Activity {
+
+    private EditText edServer;
+    private EditText edToken;
+    private EditText edName;
+    private CheckBox cbAuto;
+    private TextView tvStatus;
+    private TextView tvLog;
+    private ScrollView logScroll;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        setContentView(buildUi());
+        loadPrefs();
+        applyDeepLink(getIntent());
+
+        if (Build.VERSION.SDK_INT >= 33) {
+            requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1);
+        }
+        startLogPump();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        applyDeepLink(intent);
+    }
+
+    private View buildUi() {
+        int pad = dp(16);
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(pad, pad, pad, pad);
+
+        TextView title = new TextView(this);
+        title.setText("frpeasy 端口映射");
+        title.setTextSize(20);
+        title.setPadding(0, 0, 0, dp(8));
+        root.addView(title);
+
+        TextView hint = new TextView(this);
+        hint.setText("填入面板地址与安装令牌（面板「客户端」页可复制），点开始即可在后台保持连接。不需要 root。");
+        hint.setTextSize(13);
+        hint.setPadding(0, 0, 0, dp(12));
+        root.addView(hint);
+
+        edServer = field(root, "面板地址，如 http://1.2.3.4:28080", InputType.TYPE_TEXT_VARIATION_URI);
+        edToken = field(root, "安装令牌", InputType.TYPE_CLASS_TEXT);
+        edName = field(root, "本机名称（面板上显示用）", InputType.TYPE_CLASS_TEXT);
+
+        cbAuto = new CheckBox(this);
+        cbAuto.setText("开机自动启动");
+        cbAuto.setChecked(true);
+        root.addView(cbAuto);
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setPadding(0, dp(12), 0, dp(8));
+        row.addView(button("开始", v -> startAgent()));
+        row.addView(button("停止", v -> stopAgent()));
+        root.addView(row);
+
+        LinearLayout row2 = new LinearLayout(this);
+        row2.setOrientation(LinearLayout.HORIZONTAL);
+        row2.setPadding(0, 0, 0, dp(12));
+        row2.addView(button("省电白名单", v -> askBattery()));
+        row2.addView(button("清空日志", v -> clearLog()));
+        root.addView(row2);
+
+        tvStatus = new TextView(this);
+        tvStatus.setTextSize(14);
+        tvStatus.setPadding(0, 0, 0, dp(8));
+        root.addView(tvStatus);
+
+        tvLog = new TextView(this);
+        tvLog.setTextSize(11);
+        tvLog.setTextIsSelectable(true);
+        tvLog.setGravity(Gravity.START);
+
+        logScroll = new ScrollView(this);
+        logScroll.addView(tvLog);
+        root.addView(logScroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+        return root;
+    }
+
+    private EditText field(LinearLayout parent, String hint, int inputType) {
+        EditText e = new EditText(this);
+        e.setHint(hint);
+        e.setInputType(inputType);
+        e.setSingleLine(true);
+        parent.addView(e, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return e;
+    }
+
+    private Button button(String text, View.OnClickListener l) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setOnClickListener(l);
+        return b;
+    }
+
+    private void loadPrefs() {
+        Prefs p = Prefs.load(this);
+        edServer.setText(p.server);
+        edToken.setText(p.token);
+        edName.setText(p.name);
+        cbAuto.setChecked(p.autoStart);
+    }
+
+    /** 深链预填：frpeasy://setup?server=http://x:28080&token=abc */
+    private void applyDeepLink(Intent intent) {
+        Uri data = intent == null ? null : intent.getData();
+        if (data == null) {
+            return;
+        }
+        String server = data.getQueryParameter("server");
+        String token = data.getQueryParameter("token");
+        String name = data.getQueryParameter("name");
+        if (server != null) {
+            edServer.setText(Prefs.normalizeServer(server));
+        }
+        if (token != null) {
+            edToken.setText(token.trim());
+        }
+        if (name != null && !name.trim().isEmpty()) {
+            edName.setText(name.trim());
+        }
+    }
+
+    private void startAgent() {
+        String server = Prefs.normalizeServer(edServer.getText().toString());
+        String token = edToken.getText().toString().trim();
+        String name = edName.getText().toString().trim();
+        if (server.isEmpty() || token.isEmpty()) {
+            toast("请先填写面板地址与安装令牌");
+            return;
+        }
+        if (!server.startsWith("http://") && !server.startsWith("https://")) {
+            toast("面板地址必须以 http:// 或 https:// 开头");
+            return;
+        }
+        if (name.isEmpty()) {
+            name = Prefs.defaultName();
+            edName.setText(name);
+        }
+        Prefs.save(this, server, token, name, cbAuto.isChecked());
+
+        Intent svc = new Intent(this, AgentService.class).setAction(AgentService.ACTION_START);
+        if (Build.VERSION.SDK_INT >= 26) {
+            startForegroundService(svc);
+        } else {
+            startService(svc);
+        }
+        toast("已启动，正在连接面板");
+    }
+
+    private void stopAgent() {
+        Intent svc = new Intent(this, AgentService.class).setAction(AgentService.ACTION_STOP);
+        startService(svc);
+        toast("已停止");
+    }
+
+    /** 省电优化是本类应用最大的隐性杀手：不加白名单，锁屏后会被系统冻结。 */
+    private void askBattery() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            if (pm != null && pm.isIgnoringBatteryOptimizations(getPackageName())) {
+                toast("已在本机省电白名单中");
+                return;
+            }
+            Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+            i.setData(Uri.parse("package:" + getPackageName()));
+            startActivity(i);
+        } catch (Exception e) {
+            // 部分定制 ROM 没有这个入口，退回到设置页
+            try {
+                startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+            } catch (Exception ignored) {
+                toast("请手动在系统设置中允许后台运行");
+            }
+        }
+    }
+
+    private void clearLog() {
+        tvLog.setText("");
+    }
+
+    private void startLogPump() {
+        final android.os.Handler h = new android.os.Handler(getMainLooper());
+        h.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                List<String> lines = AgentService.tail(120);
+                StringBuilder sb = new StringBuilder();
+                for (String l : lines) {
+                    sb.append(l).append('\n');
+                }
+                tvLog.setText(sb.toString());
+                tvStatus.setText(AgentService.isRunning() ? "状态：运行中" : "状态：未运行");
+                logScroll.post(() -> logScroll.fullScroll(View.FOCUS_DOWN));
+                h.postDelayed(this, 1000);
+            }
+        }, 300);
+    }
+
+    private void toast(String s) {
+        Toast.makeText(this, s, Toast.LENGTH_SHORT).show();
+    }
+
+    private int dp(int v) {
+        return (int) (v * getResources().getDisplayMetrics().density);
+    }
+}

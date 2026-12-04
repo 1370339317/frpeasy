@@ -95,3 +95,77 @@ jobs:
             scripts/frpeasy.service
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # ---------------------------------------------------------------------------
+  # Android GUI 客户端（APK）
+  #
+  # 为什么要单独一个 job：APK 里要嵌入 Go agent 二进制，而它由上面的 release job
+  # 构建并上传。这里先等 release 完成，再从 Release 下载对应架构的 agent，
+  # 以 libfrpeasy_agent.so 的形式打进 jniLibs —— Android 10+ 禁止从数据目录
+  # exec，只有 nativeLibraryDir 里的 .so 可执行，这是唯一可行的形态。
+  android:
+    needs: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 确定版本号
+        id: ver
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            v=$(sed -n 's/^VERSION[[:space:]]*?*=[[:space:]]*//p' Makefile | head -1)
+            echo "version=${v:-0.0.0-dev}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 下载本次发布的 agent 二进制
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p dl
+          gh release download "v${{ steps.ver.outputs.version }}" -D dl -p 'frpeasy-agent-*'
+          ls -l dl
+
+      - name: 放进 jniLibs（arm64 / armv7）
+        run: |
+          A64=$(ls dl | grep -E '^frpeasy-agent-linux-arm64$' | head -1)
+          A32=$(ls dl | grep -E '^frpeasy-agent-linux-arm(v7|hf)?$' | head -1 || true)
+          echo "arm64=$A64 armv7=$A32"
+          test -n "$A64" || { echo "缺少 arm64 agent 产物"; exit 1; }
+          cp "dl/$A64" android/app/src/main/jniLibs/arm64-v8a/libfrpeasy_agent.so
+          chmod 644 android/app/src/main/jniLibs/arm64-v8a/libfrpeasy_agent.so
+          if [ -n "$A32" ]; then
+            cp "dl/$A32" android/app/src/main/jniLibs/armeabi-v7a/libfrpeasy_agent.so
+            chmod 644 android/app/src/main/jniLibs/armeabi-v7a/libfrpeasy_agent.so
+          else
+            # 没有 32 位产物就把该 ABI 目录留空，避免打出半残的 APK
+            rmdir android/app/src/main/jniLibs/armeabi-v7a 2>/dev/null || true
+            sed -i "s/abiFilters 'arm64-v8a', 'armeabi-v7a'/abiFilters 'arm64-v8a'/" android/app/build.gradle
+          fi
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      # setup-gradle 装的是 gradle 本体（仓库里没有 wrapper jar，
+      # 本地也没有 gradle 可以生成它），因此直接用 gradle 命令而不是 ./gradlew。
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.7'
+
+      - name: 构建 APK
+        run: gradle -p android assembleRelease --no-daemon
+
+      - name: 上传 APK 到 Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          APK=android/app/build/outputs/apk/release/app-release.apk
+          test -f "$APK" || { echo "没有产出 APK"; exit 1; }
+          ls -lh "$APK"
+          cp "$APK" "frpeasy-agent-android-${{ steps.ver.outputs.version }}.apk"
+          gh release upload "v${{ steps.ver.outputs.version }}" "frpeasy-agent-android-${{ steps.ver.outputs.version }}.apk" --clobber
