@@ -70,6 +70,46 @@ jobs:
           NOTES=$(git log -1 --pretty=%s)
           make dist VERSION="$VERSION" NOTES="$NOTES"
 
+      # Android GUI 客户端。
+      #
+      # 放在同一个 job 里而不是单独 job：产物就在 bin/ 下，直接拷进 jniLibs 即可，
+      # 不需要 gh release download（那条路在 CI 里静默失败，排查成本极高）。
+      # APK 也输出到 bin/frpeasy-* ，这样下面发布 Release 的文件通配符会自动带上它。
+      - name: 准备 agent（Android）
+        run: |
+          A64=bin/frpeasy-agent-linux-arm64
+          A32=bin/frpeasy-agent-linux-arm
+          test -f "$A64" || { echo "缺少 $A64"; ls -la bin; exit 1; }
+          cp "$A64" android/app/src/main/jniLibs/arm64-v8a/libfrpeasy_agent.so
+          chmod 644 android/app/src/main/jniLibs/arm64-v8a/libfrpeasy_agent.so
+          if [ -f "$A32" ]; then
+            cp "$A32" android/app/src/main/jniLibs/armeabi-v7a/libfrpeasy_agent.so
+            chmod 644 android/app/src/main/jniLibs/armeabi-v7a/libfrpeasy_agent.so
+          else
+            rmdir android/app/src/main/jniLibs/armeabi-v7a 2>/dev/null || true
+            sed -i "s/abiFilters 'arm64-v8a', 'armeabi-v7a'/abiFilters 'arm64-v8a'/" android/app/build.gradle
+          fi
+          ls -lh android/app/src/main/jniLibs/*/ || true
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v3
+        with:
+          gradle-version: '8.7'
+
+      - name: 构建 APK
+        run: |
+          gradle -p android assembleRelease --no-daemon --stacktrace
+          APK=android/app/build/outputs/apk/release/app-release.apk
+          test -f "$APK" || { echo "没有产出 APK"; find android/app/build -name '*.apk' | head; exit 1; }
+          cp "$APK" "bin/frpeasy-agent-android-${VERSION}.apk"
+          ls -lh bin/frpeasy-agent-android-*.apk
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+
       # make dist 末尾已经跑过 check-manifest，这里再算一遍独立校验和给人核验。
       # 两者作用不同：check-manifest 保证「清单与产物一致」，
       # SHA256SUMS 让人能在下载后不依赖清单自己核一遍。
@@ -96,77 +136,3 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-  # ---------------------------------------------------------------------------
-  # Android GUI 客户端（APK）
-  #
-  # APK 里要嵌入 Go agent，而它由上面的 release job 构建并上传。这里等 release 完成
-  # 后把对应架构的 agent 以 libfrpeasy_agent.so 打进 jniLibs —— Android 10+ 禁止
-  # 从数据目录 exec，只有 nativeLibraryDir 里的 .so 可执行，这是唯一可行形态。
-  android:
-    needs: release
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: 确定版本号
-        id: ver
-        run: |
-          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
-          else
-            v=$(sed -n 's/^VERSION[[:space:]]*?*=[[:space:]]*//p' Makefile | head -1)
-            echo "version=${v:-0.0.0-dev}" >> "$GITHUB_OUTPUT"
-          fi
-
-      # 不按 pattern 过滤：pattern 不匹配时 gh 会静默下载 0 个文件，
-      # 下一步就变成"缺少 arm64 产物"，看不出真实原因。
-      - name: 下载本次发布的全部产物
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          mkdir -p dl
-          gh release download "v${{ steps.ver.outputs.version }}" -D dl || true
-          echo "--- dl ---"
-          ls -la dl | head -30
-
-      - name: 放进 jniLibs（arm64 / armv7）
-        run: |
-          set -x
-          A64=$(ls dl 2>/dev/null | grep -E 'linux-arm64$' | head -1)
-          A32=$(ls dl 2>/dev/null | grep -E 'linux-arm(v7|hf)?$' | head -1)
-          echo "arm64=[$A64] armv7=[$A32]"
-          test -n "$A64" || { echo "缺少 arm64 agent 产物，dl 内容："; ls -la dl; exit 1; }
-          cp "dl/$A64" android/app/src/main/jniLibs/arm64-v8a/libfrpeasy_agent.so
-          chmod 644 android/app/src/main/jniLibs/arm64-v8a/libfrpeasy_agent.so
-          if [ -n "$A32" ]; then
-            cp "dl/$A32" android/app/src/main/jniLibs/armeabi-v7a/libfrpeasy_agent.so
-            chmod 644 android/app/src/main/jniLibs/armeabi-v7a/libfrpeasy_agent.so
-          else
-            rmdir android/app/src/main/jniLibs/armeabi-v7a 2>/dev/null || true
-            sed -i "s/abiFilters 'arm64-v8a', 'armeabi-v7a'/abiFilters 'arm64-v8a'/" android/app/build.gradle
-          fi
-          ls -lh android/app/src/main/jniLibs/*/ || true
-
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-
-      - uses: gradle/actions/setup-gradle@v3
-        with:
-          gradle-version: '8.7'
-
-      - name: 构建 APK
-        run: gradle -p android assembleRelease --no-daemon --stacktrace
-
-      - name: 上传 APK 到 Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          APK=android/app/build/outputs/apk/release/app-release.apk
-          test -f "$APK" || { echo "没有产出 APK"; find android/app/build -name '*.apk' | head; exit 1; }
-          ls -lh "$APK"
-          cp "$APK" "frpeasy-agent-android-${{ steps.ver.outputs.version }}.apk"
-          gh release upload "v${{ steps.ver.outputs.version }}" "frpeasy-agent-android-${{ steps.ver.outputs.version }}.apk" --clobber
