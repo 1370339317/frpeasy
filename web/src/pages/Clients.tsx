@@ -574,8 +574,9 @@ export function Clients() {
           <div className="mb-3 rounded-[10px] border border-border2 bg-chip p-3">
             <div className="mb-1 text-[12.5px] font-semibold text-fg">手机 / 车机：图形界面安装（推荐）</div>
             <div className="mb-2 text-[11.5px] leading-[1.6] text-dim">
-              在手机浏览器打开下面这个地址：① 下载 APK；② 回到页面点「打开并自动配置」，
-              面板地址与令牌会自动填好，只需点开始。不需要终端、不需要 adb、不需要 root。
+              手机浏览器打开下面这个地址：① 装 APK；② 点「打开并自动配置」——系统会直接拉起
+              App 并把面板地址与令牌填好，只需点开始。（复制地址后再打开 App 也行，它会自动读剪贴板。）
+              不需要终端、不需要 adb、不需要 root。
             </div>
             <div className="mb-2 flex flex-wrap items-center gap-2">
               <Button

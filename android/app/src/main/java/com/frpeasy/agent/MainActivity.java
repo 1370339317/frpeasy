@@ -51,6 +51,51 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        maybeFillFromClipboard();
+    }
+
+    /**
+     * 回前台时看一眼剪贴板：如果里面是 frpeasy://setup?... 或含 server=/token= 的文本，
+     * 就自动填好。Android 10+ 只允许有焦点的前台应用读剪贴板，onResume 正好满足。
+     *
+     * 这条路径的意义：用户从微信/浏览器复制了安装地址后，不需要回来一个字段一个字段地粘。
+     */
+    private void maybeFillFromClipboard() {
+        if (!edServer.getText().toString().trim().isEmpty()
+                && !edToken.getText().toString().trim().isEmpty()) {
+            return;
+        }
+        try {
+            android.content.ClipboardManager cm =
+                    (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            if (cm == null || !cm.hasPrimaryClip() || cm.getPrimaryClip() == null
+                    || cm.getPrimaryClip().getItemCount() == 0) {
+                return;
+            }
+            CharSequence cs = cm.getPrimaryClip().getItemAt(0).coerceToText(this);
+            String text = cs == null ? "" : cs.toString().trim();
+            int q = text.indexOf("server=");
+            if (q < 0) {
+                return;
+            }
+            Uri u = Uri.parse("frpeasy://setup?" + text.substring(q));
+            String server = u.getQueryParameter("server");
+            String token = u.getQueryParameter("token");
+            if (server != null && !server.trim().isEmpty()) {
+                edServer.setText(Prefs.normalizeServer(server));
+            }
+            if (token != null && !token.trim().isEmpty()) {
+                edToken.setText(token.trim());
+            }
+            toast("已从剪贴板填入面板地址与令牌");
+        } catch (Exception ignored) {
+            // 读不到就算了，用户仍可手动粘贴
+        }
+    }
+
+    @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         applyDeepLink(intent);

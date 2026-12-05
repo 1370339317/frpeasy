@@ -64,13 +64,22 @@ code{display:block;word-break:break-all;background:#eef1f5;padding:10px;border-r
 small{color:#7a8494}
 </style></head><body>
 <h1>frpeasy 端口映射客户端</h1>
-<p>下面这个按钮会下载 APK。装好后再点一次「打开并自动配置」，面板地址和令牌会自动填好，只需点开始。</p>
+<p>① 先装 APK；② 再点「打开并自动配置」，面板地址与令牌会自动填好，只需点开始。</p>
 <a class="btn" href="%s">① 下载 APK</a>
 <a class="btn" href="%s" style="background:#12a150">② 打开并自动配置</a>
-<p><small>如果第 ② 步没有自动拉起 App，请先完成第 ① 步，或在 App 内手动填入下面的信息：</small></p>
+<p><small>如果点 ② 没有跳出 App：先确认 APK 已安装（部分浏览器会拦截自定义 scheme 的跳转）；
+也可以在复制下面这段文字后回到 App —— 它会自动识别剪贴板并填好。</small></p>
 <code>%s</code>
 <p><small>面板地址：%s</small></p>
+<script>
+// 页面加载后自动尝试拉起 App（已安装时直接跳过去，省掉一次点击）。
+// 浏览器可能因为没有用户手势而拦截，所以上面那个按钮必须保留。
+setTimeout(function () {
+  try { window.location.href = %s; } catch (e) {}
+}, 600);
+</script>
 </body></html>`,
 		html.EscapeString(apk), html.EscapeString(deep),
-		html.EscapeString(deep), html.EscapeString(p.resolvePanelBase(r)))
+		html.EscapeString(deep), html.EscapeString(p.resolvePanelBase(r)),
+		html.EscapeString(`"`+deep+`"`))
 }
