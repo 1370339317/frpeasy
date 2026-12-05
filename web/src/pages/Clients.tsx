@@ -577,19 +577,32 @@ export function Clients() {
               在手机浏览器打开下面这个地址：① 下载 APK；② 回到页面点「打开并自动配置」，
               面板地址与令牌会自动填好，只需点开始。不需要终端、不需要 adb、不需要 root。
             </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <code className="min-w-0 flex-1 break-all rounded bg-pre px-2 py-1 font-mono text-[11.5px] text-fg">
-                {androidSetupUrl}
-              </code>
+            <div className="mb-2 flex flex-wrap items-center gap-2">
               <Button
                 size="sm"
+                onClick={() => {
+                  // 直接触发下载：/android/apk 会 302 到对应版本的 release 资产。
+                  // 在 PC 上点也有用 —— 下到电脑再传给手机，比在手机里找地址省事。
+                  window.location.href = '/android/apk'
+                }}
+              >
+                下载 APK
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
                 onClick={async () => {
                   const r = await copyWithHint(androidSetupUrl, null, '已复制安卓安装地址')
                   toast(r.msg, r.kind)
                 }}
               >
-                复制地址
+                复制安装地址
               </Button>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <code className="min-w-0 flex-1 break-all rounded bg-pre px-2 py-1 font-mono text-[11.5px] text-fg">
+                {androidSetupUrl}
+              </code>
             </div>
           </div>
         )}
