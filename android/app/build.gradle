@@ -2,6 +2,14 @@ plugins {
     id 'com.android.application'
 }
 
+// 版本号从项目版本推导（CI 传 -PappVersion=0.7.85）。
+// 0.7.85 → versionCode 785，0.8.0 → 80000：单调递增，Android 才认这是升级。
+def appVer = (project.findProperty('appVersion') ?: '1.0.0').toString()
+def verParts = appVer.tokenize('.')
+def verCode = verParts.size() > 2
+        ? verParts[0].toInteger() * 10000 + verParts[1].toInteger() * 100 + verParts[2].toInteger()
+        : 1
+
 android {
     namespace 'com.frpeasy.agent'
     compileSdk 34
@@ -10,19 +18,31 @@ android {
         applicationId "com.frpeasy.agent"
         minSdk 24
         targetSdk 34
-        versionCode 1
-        versionName "1.0"
+        versionCode verCode
+        versionName appVer
         ndk {
             // 只打包真正需要的 ABI：每个 .so 都是一份完整的 Go agent（约 9MB）
             abiFilters 'arm64-v8a', 'armeabi-v7a'
         }
     }
 
+    // 固定签名：keystore 随仓库提交。
+    //
+    // 之前用 signingConfigs.debug 是错的 —— debug keystore 由构建机在 ~/.android 下
+    // 随机生成，每次 CI 运行签名都不同，覆盖安装直接报
+    // INSTALL_FAILED_UPDATE_INCOMPATIBLE（签名不一致）。侧载分发必须有稳定的 key。
+    signingConfigs {
+        release {
+            storeFile file('../keystore/frpeasy.jks')
+            storePassword 'frpeasy2026'
+            keyAlias 'frpeasy'
+            keyPassword 'frpeasy2026'
+        }
+    }
+
     buildTypes {
         release {
-            // 侧载分发（面板下载），不追求商店签名；用 debug 证书保证可安装且无需人工配置。
-            // 换正式证书只需在 CI 里注入 keystore 并替换这里的 signingConfig。
-            signingConfig signingConfigs.debug
+            signingConfig signingConfigs.release
             minifyEnabled false
         }
     }

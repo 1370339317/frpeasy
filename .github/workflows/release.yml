@@ -103,7 +103,7 @@ jobs:
 
       - name: 构建 APK
         run: |
-          gradle -p android assembleRelease --no-daemon --stacktrace
+          gradle -p android assembleRelease --no-daemon --stacktrace -PappVersion="${VERSION}"
           APK=android/app/build/outputs/apk/release/app-release.apk
           test -f "$APK" || { echo "没有产出 APK"; find android/app/build -name '*.apk' | head; exit 1; }
           cp "$APK" "bin/frpeasy-agent-android-${VERSION}.apk"
