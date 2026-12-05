@@ -41,6 +41,29 @@ var commonServices = map[int]string{
 	8443:  "Web(HTTPS)",
 	27017: "MongoDB",
 	50000: "Web(HTTP)",
+
+	// 以下是为「读不到 /proc/net/tcp 的环境」补的候选：Android 上 SELinux 禁止普通
+	// 应用枚举监听端口，OS 枚举必然为空，只能靠逐个拨测这张表来发现服务。
+	5037:  "adb server",
+	5555:  "adbd (adb tcpip)",
+	4780:  "dev server",
+	7000:  "Web(HTTP)",
+	8008:  "Web(HTTP)",
+	8081:  "Web(HTTP)",
+	8082:  "Web(HTTP)",
+	8088:  "Web(HTTP)",
+	8090:  "Web(HTTP)",
+	8181:  "Web(HTTP)",
+	8787:  "Web(HTTP)",
+	8788:  "Web(HTTP)",
+	8880:  "Web(HTTP)",
+	9443:  "Web(HTTPS)",
+	10000: "Webmin/Web",
+	11211: "memcached",
+	12345: "dev server",
+	18080: "Web(HTTP)",
+	22222: "SSH(alt)",
+	50051: "gRPC",
 }
 
 // webPorts 用于自动选择“主服务”时优先命中 Web 类端口。
@@ -48,6 +71,8 @@ var webPorts = map[int]bool{
 	80: true, 443: true, 8080: true, 8000: true, 8888: true, 9000: true,
 	9090: true, 5000: true, 8123: true, 8096: true, 8443: true, 5050: true,
 	3000: true, 4000: true, 50000: true,
+	8008: true, 8081: true, 8082: true, 8088: true, 8090: true, 8181: true,
+	8787: true, 8788: true, 8880: true, 9443: true, 10000: true, 18080: true,
 }
 
 // maxDiscoverPorts 限制上报的服务数量，避免一次心跳塞进过多噪声端口。
