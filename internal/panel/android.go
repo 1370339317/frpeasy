@@ -3,9 +3,14 @@ package panel
 import (
 	"fmt"
 	"html"
+	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 )
 
 // releaseRepo 是发布资产的来源仓库。整个项目的 CI / 发布地址都绑定在这里，
@@ -37,9 +42,78 @@ func (p *Panel) androidSetupURL(r *http.Request) string {
 	return p.resolvePanelBase(r) + "/android/setup"
 }
 
-// androidApkHandler GET /android/apk —— 跳转到对应的 release 资产。
+// apkMu 保证并发请求只触发一次下载。
+var apkMu sync.Mutex
+
+// androidApkHandler GET /android/apk
+//
+// 面板**自己**把 APK 拉下来并缓存到 <data>/bin，再本地发给浏览器。
+//
+// 为什么不再 302 到 GitHub：用户的网络到不了 GitHub（实测连接被重置），
+// 点下载会直接失败；而服务器到 GitHub 是通的。让服务器代取一次、缓存下来，
+// 之后所有客户端都从面板直连下载，不再依赖外网的可达性。
 func (p *Panel) androidApkHandler(w http.ResponseWriter, r *http.Request) {
-	http.Redirect(w, r, p.androidApkURL(), http.StatusFound)
+	v := strings.TrimPrefix(p.version, "v")
+	name := fmt.Sprintf("frpeasy-agent-android-%s.apk", v)
+	dst := filepath.Join(p.dataDir, "bin", name)
+
+	if _, err := os.Stat(dst); err != nil {
+		if ferr := p.fetchAPK(dst, p.androidApkURL()); ferr != nil {
+			http.Error(w, "面板缓存 APK 失败："+ferr.Error()+
+				"。可稍后在服务器上手动把 APK 放到 "+filepath.Dir(dst)+" 再试。",
+				http.StatusBadGateway)
+			return
+		}
+	}
+	w.Header().Set("Content-Type", "application/vnd.android.package-archive")
+	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
+	w.Header().Set("Content-Length", fmt.Sprint(fileSize(dst)))
+	http.ServeFile(w, r, dst)
+}
+
+// fetchAPK 从 release 下载到本地缓存；先写 .part 再 rename，避免半截文件被当成有效产物。
+func (p *Panel) fetchAPK(dst, src string) error {
+	apkMu.Lock()
+	defer apkMu.Unlock()
+	if _, err := os.Stat(dst); err == nil {
+		return nil // 等待期间别的请求已经下好了
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	client := &http.Client{Timeout: 240 * time.Second}
+	resp, err := client.Get(src)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("下载返回 %d", resp.StatusCode)
+	}
+	tmp := dst + ".part"
+	f, err := os.Create(tmp)
+	if err != nil {
+		return err
+	}
+	n, cerr := io.Copy(f, resp.Body)
+	f.Close()
+	if cerr != nil {
+		_ = os.Remove(tmp)
+		return cerr
+	}
+	// 低于 1MB 基本可以确定是错误页而不是 APK
+	if n < 1<<20 {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("下载内容只有 %d 字节，疑似错误页", n)
+	}
+	return os.Rename(tmp, dst)
+}
+
+func fileSize(path string) int64 {
+	if st, err := os.Stat(path); err == nil {
+		return st.Size()
+	}
+	return 0
 }
 
 // androidSetupHandler GET /android/setup
