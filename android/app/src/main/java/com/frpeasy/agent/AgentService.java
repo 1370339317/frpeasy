@@ -169,6 +169,16 @@ public class AgentService extends Service {
                     "-token", p.token,
                     "-data", data.getAbsolutePath(),
                     "-name", p.name);
+            // frpc 同样是二进制：Android 禁止从应用数据目录 exec，所以它也被打进
+            // APK，以 libfrpcexec.so 的形式放在 nativeLibraryDir。这里通过环境变量
+            // 告诉 agent "别下载、直接执行这个路径"。
+            File frpc = new File(getApplicationInfo().nativeLibraryDir, "libfrpcexec.so");
+            if (frpc.exists()) {
+                pb.environment().put("FRPEASY_FRPC", frpc.getAbsolutePath());
+                log("[app] 使用内置 frpc：" + frpc.getAbsolutePath());
+            } else {
+                log("[app] 未内置 frpc，agent 将尝试自行下载（Android 上大概率无法执行）");
+            }
             pb.redirectErrorStream(true);
             proc = pb.start();
             running = true;

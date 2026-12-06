@@ -142,6 +142,11 @@ func NewFrpcManager(dataDir string) *FrpcManager {
 }
 
 func (m *FrpcManager) binaryPath() string {
+	// 环境变量优先：Android 上应用数据目录不可执行（W^X），frpc 必须由 APK 内置、
+	// 从 nativeLibraryDir 运行。此时 agent 不需要（也不允许）自己下载 frpc。
+	if p := strings.TrimSpace(os.Getenv("FRPEASY_FRPC")); p != "" {
+		return p
+	}
 	return filepath.Join(m.binDir, "frpc"+shared.ExeSuffix())
 }
 
@@ -235,6 +240,14 @@ func (m *FrpcManager) CurrentVersion() string {
 // EnsureBinary 确保 frpc 二进制存在且版本匹配，否则从 GitHub（可经镜像）拉取。
 // 失败后退避 pullRetryCooldown，避免每轮心跳都重新拉一遍几十 MB。
 func (m *FrpcManager) EnsureBinary(version string) (string, error) {
+	// 内置 frpc：直接用，不下载、不比对版本。
+	// APK 里的这份版本由 CI 固定，面板升级 frp 版本时需要在 CI 里同步改。
+	if p := strings.TrimSpace(os.Getenv("FRPEASY_FRPC")); p != "" {
+		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			return p, nil
+		}
+		return "", fmt.Errorf("内置 frpc 不存在或不可用：%s", p)
+	}
 	cur := m.CurrentVersion()
 	bin := m.binaryPath()
 	_, statErr := os.Stat(bin)

@@ -273,8 +273,7 @@ public class MainActivity extends Activity {
     private void copyLog() {
         StringBuilder sb = new StringBuilder();
         for (String l : AgentService.tail(400)) {
-            sb.append(l).append('
-');
+            sb.append(l).append('\n');
         }
         if (sb.length() == 0) {
             toast("暂无日志");

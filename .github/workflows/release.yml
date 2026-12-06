@@ -92,6 +92,24 @@ jobs:
           fi
           ls -lh android/app/src/main/jniLibs/*/ || true
 
+      # frpc 也必须内置：Android 只允许执行 nativeLibraryDir 下的文件。
+      # 版本在这里固定，面板若升级 frp 版本需要同步改这一处。
+      - name: 内置 frpc（Android）
+        env:
+          FRP_VER: '0.61.1'
+        run: |
+          set -e
+          for arch in arm64 arm; do
+            if [ "$arch" = "arm64" ]; then abi=arm64-v8a; else abi=armeabi-v7a; fi
+            [ -d "android/app/src/main/jniLibs/$abi" ] || continue
+            url="https://github.com/fatedier/frp/releases/download/v${FRP_VER}/frp_${FRP_VER}_linux_${arch}.tar.gz"
+            curl -fsSL --max-time 120 -o /tmp/frp_${arch}.tgz "$url"
+            mkdir -p /tmp/frp_${arch} && tar -xzf /tmp/frp_${arch}.tgz -C /tmp/frp_${arch}
+            cp /tmp/frp_${arch}/frp_${FRP_VER}_linux_${arch}/frpc "android/app/src/main/jniLibs/$abi/libfrpcexec.so"
+            chmod 644 "android/app/src/main/jniLibs/$abi/libfrpcexec.so"
+          done
+          ls -lh android/app/src/main/jniLibs/*/ || true
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
