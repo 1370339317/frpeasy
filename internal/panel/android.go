@@ -122,7 +122,9 @@ func fileSize(path string) int64 {
 // 面向不想敲命令、也不想手抄令牌的用户。
 func (p *Panel) androidSetupHandler(w http.ResponseWriter, r *http.Request) {
 	deep := p.androidDeepLink(r)
-	apk := p.androidApkURL()
+	// 必须指向面板自己的 /android/apk：面板会缓存并本地下发。
+	// 直接给 GitHub 直链在受限网络下等于"点了没反应"。
+	apk := "/android/apk"
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	fmt.Fprintf(w, `<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
