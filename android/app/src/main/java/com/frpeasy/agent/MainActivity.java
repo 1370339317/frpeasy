@@ -36,6 +36,9 @@ public class MainActivity extends Activity {
     private TextView tvStatus;
     private TextView tvLog;
     private ScrollView logScroll;
+    // 日志每秒刷新会把 TextView 的选区清掉，导致"选不中、复制不了"。
+    // 暂停刷新 + 一键复制，两条路都能拿到文本。
+    private boolean logPaused;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -139,7 +142,11 @@ public class MainActivity extends Activity {
         row2.setOrientation(LinearLayout.HORIZONTAL);
         row2.setPadding(0, 0, 0, dp(12));
         row2.addView(button("省电白名单", v -> askBattery()));
-        row2.addView(button("清空日志", v -> clearLog()));
+        row2.addView(button("暂停日志", v -> {
+            logPaused = !logPaused;
+            toast(logPaused ? "日志已暂停，可长按选择复制" : "日志已恢复刷新");
+        }));
+        row2.addView(button("复制日志", v -> copyLog()));
         root.addView(row2);
 
         tvStatus = new TextView(this);
@@ -262,11 +269,37 @@ public class MainActivity extends Activity {
         tvLog.setText("");
     }
 
+    /** 一键把当前日志写进剪贴板 —— 用户排错时最需要的就是"能贴出来"。 */
+    private void copyLog() {
+        StringBuilder sb = new StringBuilder();
+        for (String l : AgentService.tail(400)) {
+            sb.append(l).append('
+');
+        }
+        if (sb.length() == 0) {
+            toast("暂无日志");
+            return;
+        }
+        android.content.ClipboardManager cm =
+                (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        if (cm == null) {
+            toast("剪贴板不可用");
+            return;
+        }
+        cm.setPrimaryClip(android.content.ClipData.newPlainText("frpeasy log", sb.toString()));
+        toast("日志已复制（" + sb.length() + " 字符）");
+    }
+
     private void startLogPump() {
         final android.os.Handler h = new android.os.Handler(getMainLooper());
         h.postDelayed(new Runnable() {
             @Override
             public void run() {
+                if (logPaused) {
+                    tvStatus.setText(AgentService.isRunning() ? "状态：运行中（日志已暂停）" : "状态：未运行（日志已暂停）");
+                    h.postDelayed(this, 1000);
+                    return;
+                }
                 List<String> lines = AgentService.tail(120);
                 StringBuilder sb = new StringBuilder();
                 for (String l : lines) {

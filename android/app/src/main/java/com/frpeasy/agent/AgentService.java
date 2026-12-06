@@ -76,7 +76,15 @@ public class AgentService extends Service {
             return START_NOT_STICKY;
         }
 
-        startForegroundCompat();
+        try {
+            startForegroundCompat();
+        } catch (Throwable e) {
+            // Android 14 起，前台服务必须显式声明并传入 type；权限/类型缺失时
+            // 系统抛 SecurityException 或 MissingForegroundServiceTypeException。
+            // 以前这里不捕获，异常被系统吞掉，界面上只剩一句"权限未声明"。
+            log("[app] 启动前台服务失败：" + e.getClass().getName() + " / " + e.getMessage());
+            return START_STICKY;
+        }
         Prefs p = Prefs.load(this);
         if (p.server.isEmpty() || p.token.isEmpty()) {
             log("[app] 未配置面板地址或安装令牌，服务不会启动");
@@ -114,7 +122,15 @@ public class AgentService extends Service {
                         android.graphics.drawable.Icon.createWithResource(
                                 this, android.R.drawable.ic_menu_close_clear_cancel),
                         "停止", psi).build());
-        startForeground(NOTIF_ID, b.build());
+        Notification n = b.build();
+        if (Build.VERSION.SDK_INT >= 29) {
+            // 显式传 type：targetSdk 34 时只传 (id, notification) 会抛
+            // MissingForegroundServiceTypeException。
+            startForeground(NOTIF_ID, n,
+                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+        } else {
+            startForeground(NOTIF_ID, n);
+        }
     }
 
     private void stopForegroundCompat() {
@@ -217,6 +233,24 @@ public class AgentService extends Service {
             proc = null;
         }
         running = false;
+    }
+
+    /**
+     * 用户从最近任务里划掉 App 时，前台服务在部分 ROM 上会被一起杀掉。
+     * 这里立刻把它拉回来（stopWithTask=false 已保证不会被系统主动停止）。
+     */
+    @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        if (!stopping) {
+            Intent restart = new Intent(getApplicationContext(), AgentService.class)
+                    .setAction(ACTION_START);
+            if (Build.VERSION.SDK_INT >= 26) {
+                getApplicationContext().startForegroundService(restart);
+            } else {
+                getApplicationContext().startService(restart);
+            }
+        }
+        super.onTaskRemoved(rootIntent);
     }
 
     @Override
