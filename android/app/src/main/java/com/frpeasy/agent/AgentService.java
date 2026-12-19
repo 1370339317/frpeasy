@@ -41,6 +41,17 @@ public class AgentService extends Service {
 
     private Process proc;
     private volatile boolean stopping;
+    private static volatile boolean foregroundOk;
+    private static volatile String foregroundError = "";
+
+    /** 前台服务是否真的进入了前台状态（false 时进程会被系统当缓存进程冻结）。 */
+    public static boolean isForegroundOk() {
+        return foregroundOk;
+    }
+
+    public static String foregroundError() {
+        return foregroundError == null ? "" : foregroundError;
+    }
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
 
@@ -75,6 +86,7 @@ public class AgentService extends Service {
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
             stopping = true;
             stopAgent();
+            foregroundOk = false;
             WatchdogReceiver.cancel(this);
             stopForegroundCompat();
             stopSelf();
@@ -84,10 +96,11 @@ public class AgentService extends Service {
         try {
             startForegroundCompat();
         } catch (Throwable e) {
-            // Android 14 起，前台服务必须显式声明并传入 type；权限/类型缺失时
-            // 系统抛 SecurityException 或 MissingForegroundServiceTypeException。
-            // 以前这里不捕获，异常被系统吞掉，界面上只剩一句"权限未声明"。
-            log("[app] 启动前台服务失败：" + e.getClass().getName() + " / " + e.getMessage());
+            // 前台服务没起来 = 离开前台必被冻结（cached process）。
+            // 把异常站成可见状态，界面直接显示，不再静默。
+            foregroundOk = false;
+            foregroundError = e.getClass().getSimpleName() + ": " + e.getMessage();
+            log("[app] 启动前台服务失败：" + foregroundError);
             return START_STICKY;
         }
         // 看门狗：定时自检 + 复活（应用被冻结/杀掉后尽力拉回）
@@ -131,14 +144,18 @@ public class AgentService extends Service {
                                 this, android.R.drawable.ic_menu_close_clear_cancel),
                         "停止", psi).build());
         Notification n = b.build();
-        if (Build.VERSION.SDK_INT >= 29) {
-            // 显式传 type：targetSdk 34 时只传 (id, notification) 会抛
-            // MissingForegroundServiceTypeException。
+        if (Build.VERSION.SDK_INT >= 34) {
+            // Android 14+：必须显式传 type，且 manifest 要声明 specialUse + 对应权限。
             startForeground(NOTIF_ID, n,
                     android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
         } else {
+            // Android 10–13 不认识 SPECIAL_USE 这个位；传进去在部分 ROM 上会被判成
+            // 非法类型而抛异常（Service 起不来 -> 离开前台立刻被冻结）。
+            // 这些版本本来也不要求传 type，用两参数版本最稳。
             startForeground(NOTIF_ID, n);
         }
+        foregroundOk = true;
+        foregroundError = "";
     }
 
     private void stopForegroundCompat() {

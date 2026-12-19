@@ -153,6 +153,7 @@ public class MainActivity extends Activity {
             toast(logPaused ? "日志已暂停，可长按选择复制" : "日志已恢复刷新");
         }));
         row2.addView(button("复制日志", v -> copyLog()));
+        row2.addView(button("应用设置", v -> openAppSettings()));
         root.addView(row2);
 
         tvStatus = new TextView(this);
@@ -333,6 +334,17 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** 打开系统「应用信息」页：自启动 / 后台限制 / 电池策略 都在这里改。 */
+    private void openAppSettings() {
+        try {
+            Intent i = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+            i.setData(Uri.parse("package:" + getPackageName()));
+            startActivity(i);
+        } catch (Exception e) {
+            toast("打不开应用设置：" + e.getMessage());
+        }
+    }
+
     private void clearLog() {
         tvLog.setText("");
     }
@@ -373,12 +385,39 @@ public class MainActivity extends Activity {
                     sb.append(l).append('\n');
                 }
                 tvLog.setText(sb.toString());
-                tvStatus.setText((AgentService.isRunning() ? "状态：运行中" : "状态：未运行")
-                        + (Prefs.rootMode(MainActivity.this) ? " · Root 守护已启用" : ""));
+                tvStatus.setText(buildStatusLine());
                 logScroll.post(() -> logScroll.fullScroll(View.FOCUS_DOWN));
                 h.postDelayed(this, 1000);
             }
         }, 300);
+    }
+
+    private String buildStatusLine() {
+        StringBuilder b = new StringBuilder();
+        b.append(AgentService.isRunning() ? "agent：运行中" : "agent：未运行");
+        if (AgentService.isForegroundOk()) {
+            b.append(" · 前台服务：已进入前台");
+        } else {
+            String e = AgentService.foregroundError();
+            b.append(" · 前台服务：").append(e.isEmpty() ? "未启动" : "失败(" + e + ")");
+        }
+        try {
+            boolean notif = Build.VERSION.SDK_INT < 33
+                    || checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+                    == android.content.pm.PackageManager.PERMISSION_GRANTED;
+            b.append(" · 通知：").append(notif ? "已授权" : "未授权");
+        } catch (Throwable ignored) {
+        }
+        try {
+            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            boolean bat = pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
+            b.append(" · 省电白名单：").append(bat ? "已加入" : "未加入");
+        } catch (Throwable ignored) {
+        }
+        if (Prefs.rootMode(MainActivity.this)) {
+            b.append(" · Root 守护：开");
+        }
+        return b.toString();
     }
 
     private void toast(String s) {
