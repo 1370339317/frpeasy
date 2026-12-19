@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	qrcode "github.com/skip2/go-qrcode"
 )
 
 // releaseRepo 是发布资产的来源仓库。整个项目的 CI / 发布地址都绑定在这里，
@@ -116,6 +118,30 @@ func fileSize(path string) int64 {
 	return 0
 }
 
+// androidQRHandler GET /android/qr?u=/android/apk
+//
+// 生成二维码图片（PNG）。u 只接受站内相对路径（/ 开头），其内容展开为
+// resolvePanelBase(r)+u —— 这样二维码里带的是用户当前访问的那个公网地址，
+// 不会因为服务器自己不知道对外地址而写成 127.0.0.1。
+//
+// 手机扫一下就能下载（首页需要「没 WiFi、也不方便发链接」的场景）。
+func (p *Panel) androidQRHandler(w http.ResponseWriter, r *http.Request) {
+	u := strings.TrimSpace(r.URL.Query().Get("u"))
+	if u == "" || !strings.HasPrefix(u, "/") || strings.Contains(u, "://") {
+		http.Error(w, "u 必须是以 / 开头的站内路径", http.StatusBadRequest)
+		return
+	}
+	target := p.resolvePanelBase(r) + u
+	png, err := qrcode.Encode(target, qrcode.Medium, 512)
+	if err != nil {
+		http.Error(w, "生成二维码失败："+err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "image/png")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write(png)
+}
+
 // androidSetupHandler GET /android/setup
 //
 // 手机浏览器打开这一个地址即可：下载 APK + 打开 App 时自动带上面板地址与令牌。
@@ -138,8 +164,15 @@ a.btn{display:block;text-align:center;background:#0b63f6;color:#fff;text-decorat
 padding:14px;border-radius:10px;font-size:16px;margin:20px 0}
 code{display:block;word-break:break-all;background:#eef1f5;padding:10px;border-radius:8px;font-size:12px}
 small{color:#7a8494}
+.qr{display:flex;gap:16px;justify-content:center;margin:8px 0}
+.qr img{background:#fff;border:1px solid #dde2ea;border-radius:10px;padding:6px}
 </style></head><body>
 <h1>frpeasy 端口映射客户端</h1>
+<div class="qr">
+<img src="/android/qr?u=/android/setup" alt="扫码打开本页" width="150" height="150">
+<img src="/android/qr?u=/android/apk" alt="扫码直接下载" width="150" height="150">
+</div>
+<p style="text-align:center;margin-top:4px" class="small">左：扫码打开安装页　右：扫码直接下载 APK</p>
 <p>① 先装 APK；② 再点「打开并自动配置」，面板地址与令牌会自动填好，只需点开始。</p>
 <a class="btn" href="%s">① 下载 APK</a>
 <a class="btn" href="%s" style="background:#12a150">② 打开并自动配置</a>

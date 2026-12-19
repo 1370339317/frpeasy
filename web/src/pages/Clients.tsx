@@ -605,6 +605,32 @@ export function Clients() {
                 {androidSetupUrl}
               </code>
             </div>
+            <div className="mt-3 flex flex-wrap items-start gap-4">
+              <div className="text-center">
+                <img
+                  src="/android/qr?u=/android/setup"
+                  alt="扫码打开安装页"
+                  width={120}
+                  height={120}
+                  className="rounded-[6px] border border-border2 bg-white p-1"
+                />
+                <div className="mt-1 text-[11px] text-dim">扫码打开安装页</div>
+              </div>
+              <div className="text-center">
+                <img
+                  src="/android/qr?u=/android/apk"
+                  alt="扫码下载 APK"
+                  width={120}
+                  height={120}
+                  className="rounded-[6px] border border-border2 bg-white p-1"
+                />
+                <div className="mt-1 text-[11px] text-dim">扫码直接下载 APK</div>
+              </div>
+              <div className="max-w-[300px] text-[11.5px] leading-[1.6] text-dim">
+                手机没连同一网络时也能用：用手机相机/浏览器扫左图打开安装页，
+                或扫右图直接下载 APK。二维码里是你的面板公网地址。
+              </div>
+            </div>
           </div>
         )}
         <div className="mt-2 text-xs leading-[1.6] text-dim">

@@ -257,6 +257,8 @@ func (p *Panel) Run(listen string) error {
 	// 安卓图形客户端：一个链接同时完成下载与参数预填（免手抄地址/令牌）
 	mux.HandleFunc("GET /android/setup", p.androidSetupHandler)
 	mux.HandleFunc("GET /android/apk", p.androidApkHandler)
+	// 二维码：手机扫码即可下载/打开安装页
+	mux.HandleFunc("GET /android/qr", p.androidQRHandler)
 	// 拆除一条域名入口：EdgeOne 加速域名 + DNSPod 解析（与"创建"成对）
 	mux.HandleFunc("POST /api/cdn/teardown", p.requireAuth(p.cdnTeardownHandler))
 	mux.HandleFunc("GET /api/frps", p.requireAuth(p.frpsControlHandler))
