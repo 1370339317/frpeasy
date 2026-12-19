@@ -35,7 +35,12 @@ public class MainActivity extends Activity {
     private CheckBox cbAuto;
     private CheckBox cbRoot;
     private TextView tvStatus;
+    private TextView tvPerm;
     private TextView tvLog;
+    // 权限请求码 + 一次性标志（避免"拒绝 -> 再要"死循环）
+    private static final int REQ_PERM = 9001;
+    private boolean askedNotifOnce;
+    private boolean pendingStart;
     private ScrollView logScroll;
     // 日志每秒刷新会把 TextView 的选区清掉，导致"选不中、复制不了"。
     // 暂停刷新 + 一键复制，两条路都能拿到文本。
@@ -48,9 +53,9 @@ public class MainActivity extends Activity {
         loadPrefs();
         applyDeepLink(getIntent());
 
-        if (Build.VERSION.SDK_INT >= 33) {
-            requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1);
-        }
+        // 启动时：列出权限状态，缺的自动申请（通知）；省电白名单在首次「开始」时提示
+        refreshPerm();
+        requestMissingPermissions(false);
         startLogPump();
     }
 
@@ -58,6 +63,93 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         maybeFillFromClipboard();
+        refreshPerm();
+    }
+
+    // ---------------------------- 权限 ----------------------------
+
+    private boolean notifGranted() {
+        return Build.VERSION.SDK_INT < 33
+                || checkSelfPermission("android.permission.POST_NOTIFICATIONS")
+                == android.content.pm.PackageManager.PERMISSION_GRANTED;
+    }
+
+    private boolean batteryWhitelisted() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            return pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
+        } catch (Throwable e) {
+            return false;
+        }
+    }
+
+    /** 权限清单：哪些需要用户授权、哪些安装即授予。 */
+    private String permSummary() {
+        StringBuilder b = new StringBuilder("权限清单：\n");
+        b.append("· 通知（POST_NOTIFICATIONS）：")
+                .append(Build.VERSION.SDK_INT < 33 ? "系统版本 <13，无需授权"
+                        : (notifGranted() ? "已授权" : "未授权 — 缺它前台服务通知不显示"))
+                .append("\n");
+        b.append("· 忽略电池优化：")
+                .append(batteryWhitelisted() ? "已加入" : "未加入 — 未加入时息屏/后台可能被冻结")
+                .append("\n");
+        b.append("· 网络 / 前台服务 / 唤醒锁 / Wi-Fi / 开机广播：安装时自动授予，无需手动\n");
+        b.append("· 自启动 / 后台运行：厂商系统设置项，程序无法检测 — 点「应用设置」手动放行");
+        return b.toString();
+    }
+
+    private void refreshPerm() {
+        if (tvPerm != null) {
+            tvPerm.setText(permSummary());
+        }
+    }
+
+    /**
+     * 申请缺失的运行时权限。
+     * @param includeBattery 是否顺带打开「忽略电池优化」的授权页
+     */
+    private void requestMissingPermissions(boolean includeBattery) {
+        refreshPerm();
+        boolean needNotif = Build.VERSION.SDK_INT >= 33 && !notifGranted();
+        if (needNotif) {
+            requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, REQ_PERM);
+        }
+        if (includeBattery && !batteryWhitelisted()) {
+            askBattery();
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode != REQ_PERM) {
+            return;
+        }
+        refreshPerm();
+        boolean ok = grantResults.length > 0
+                && grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED;
+        toast(ok ? "通知权限已授予" : "未授予通知权限：服务仍可运行，但通知栏不显示常驻通知");
+        // 用户点「开始」触发的授权：无论允许与否都继续启动，不把流程卡死
+        if (pendingStart) {
+            pendingStart = false;
+            askedNotifOnce = true;
+            startAgent();
+        }
+    }
+
+    /** 使用前检查：缺通知权限先要；省电白名单未加则提示（不阻塞启动）。 */
+    private boolean checkPermissionsBeforeUse() {
+        refreshPerm();
+        if (Build.VERSION.SDK_INT >= 33 && !notifGranted() && !askedNotifOnce) {
+            pendingStart = true;
+            requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, REQ_PERM);
+            return false;
+        }
+        if (!batteryWhitelisted()) {
+            toast("建议加入省电白名单，否则切到后台可能被系统冻结");
+            askBattery();
+        }
+        return true;
     }
 
     /**
@@ -139,7 +231,10 @@ public class MainActivity extends Activity {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setPadding(0, dp(12), 0, dp(8));
-        row.addView(button("开始", v -> startAgent()));
+        row.addView(button("开始", v -> {
+            askedNotifOnce = false;
+            startAgent();
+        }));
         row.addView(button("停止", v -> stopAgent()));
         row.addView(button("应用 Root 守护", v -> applyRootMode()));
         root.addView(row);
@@ -153,6 +248,10 @@ public class MainActivity extends Activity {
             toast(logPaused ? "日志已暂停，可长按选择复制" : "日志已恢复刷新");
         }));
         row2.addView(button("复制日志", v -> copyLog()));
+        row2.addView(button("权限检查", v -> {
+            askedNotifOnce = false;
+            requestMissingPermissions(true);
+        }));
         row2.addView(button("应用设置", v -> openAppSettings()));
         root.addView(row2);
 
@@ -160,6 +259,11 @@ public class MainActivity extends Activity {
         tvStatus.setTextSize(14);
         tvStatus.setPadding(0, 0, 0, dp(8));
         root.addView(tvStatus);
+
+        tvPerm = new TextView(this);
+        tvPerm.setTextSize(12);
+        tvPerm.setPadding(0, 0, 0, dp(8));
+        root.addView(tvPerm);
 
         tvLog = new TextView(this);
         tvLog.setTextSize(11);
@@ -236,6 +340,10 @@ public class MainActivity extends Activity {
             edName.setText(name);
         }
         Prefs.save(this, server, token, name, cbAuto.isChecked());
+
+        if (!checkPermissionsBeforeUse()) {
+            return; // 等用户在系统弹窗里授权，回调里会继续
+        }
 
         if (cbRoot.isChecked()) {
             // 交给 root 守护：它脱离 App 进程，App 被杀也不受影响
