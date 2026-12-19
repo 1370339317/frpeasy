@@ -20,13 +20,19 @@ import java.nio.charset.StandardCharsets;
  *      在开机 late_start 阶段直接拉起（不经过 Android 组件调度）
  *   3. run.sh 自带「等网络 + 守护循环」：开机早期网络没就绪时先等，agent 退出就重拉
  *
- * 2026-12-19 踩过的坑：第一版用 `pkill -f 'frpeasy-root/frpeasy-agent'` 停旧实例，
- * 而 su 的 cmdline 就是整段脚本、本身包含这个字符串，pkill 把自己杀掉（exit=143）。
- * 现在一律按 /proc/<pid>/cmdline 的**前缀**匹配，且跳过自身。
+ * 2026-12-19 踩过的坑：pkill -f 'frpeasy-root/frpeasy-agent' 会匹配到 su 自己的
+ * cmdline（整段脚本），把自己杀掉（exit=143）。现在一律按 /proc/<pid>/cmdline
+ * 的**前缀**匹配，且跳过自身。
  *
- * 2026-12-20 踩过的坑：run.sh 只有一行 `exec agent`，开机时网络还没就绪，
+ * 2026-12-20 踩过的坑（1）：run.sh 只有一行 `exec agent`，开机时网络还没就绪，
  * agent 首次注册失败直接退出，没有守护 → 开机自启"看起来根本没跑起来"。
- * 现在 run.sh 是循环守护 + 等待 boot_completed/默认路由。
+ * 现在 run.sh 是循环守护 + 等待默认路由。
+ *
+ * 2026-12-20 踩过的坑（2）：run.sh 的等网络循环里用了 `awk` 与 `getprop`——
+ * 部分设备/上下文没有 awk，命令替换得到空串 → 条件永远不成立 → 白等 240 秒，
+ * 表现为"点开始/重启后几分钟内面板根本看不到这台机器"。现在只用 shell 内建 +
+ * cat/tr/read，不依赖 awk / getprop；启动用 nohup（不再用 setsid，避免某些
+ * toybox 版本 setsid 失败后直接退出）。
  *
  * 代价：需要用户在 Magisk 里授权 su；卸载 App 不会自动清掉 root 侧的文件。
  */
@@ -100,26 +106,29 @@ final class RootManager {
         String name = p.name.replace("'", "").replace("\n", " ");
         String server = p.server.replace("'", "");
 
-        // run.sh：等开机 + 等网络 + 守护循环。
+        // run.sh：等默认路由（只用 shell 内建 + read，不用 awk/getprop）+ 守护循环。
         // 开机 late_start 时 Wi-Fi/数据网常常还没起来，agent 首次注册会失败；
-        // 以前 exec 一次退出就没了，现在：先等到 boot_completed + 默认路由，
-        // 再循环启动（退出就等 5 秒重来）。
+        // 这里等路由出现（最多 180s），之后循环启动 agent，退出 5s 后重来。
         String runSh =
                 "#!/system/bin/sh\n" +
                 "DIR=" + DIR + "\n" +
                 "export FRPEASY_FRPC=$DIR/frpc\n" +
+                "echo \"[run.sh] start\" >> $DIR/run.log\n" +
                 "i=0\n" +
-                "while [ $i -lt 120 ]; do\n" +
-                "  b=$(getprop sys.boot_completed 2>/dev/null)\n" +
-                "  r=$(cat /proc/net/route 2>/dev/null | awk 'NR>1 && $2==\"00000000\"{print 1;exit}')\n" +
-                "  if [ \"$b\" = \"1\" ] && [ \"$r\" = \"1\" ]; then break; fi\n" +
+                "while [ $i -lt 90 ]; do\n" +
+                "  r=0\n" +
+                "  while read -r a b c; do\n" +
+                "    if [ \"$b\" = \"00000000\" ]; then r=1; break; fi\n" +
+                "  done < /proc/net/route 2>/dev/null\n" +
+                "  if [ \"$r\" = \"1\" ]; then break; fi\n" +
                 "  i=$((i+1)); sleep 2\n" +
                 "done\n" +
+                "echo \"[run.sh] net_ready i=$i\" >> $DIR/run.log\n" +
                 "while true; do\n" +
                 "  $DIR/frpeasy-agent -server '" + server + "' -token '" + p.token +
                 "' -data $DIR/data -name '" + name + "' >> $DIR/agent.log 2>&1\n" +
                 "  code=$?\n" +
-                "  echo \"[run.sh] agent exited code=$code, restart in 5s\" >> $DIR/agent.log\n" +
+                "  echo \"[run.sh] agent exited code=$code, restart in 5s\" >> $DIR/run.log\n" +
                 "  sleep 5\n" +
                 "done\n";
 
@@ -159,18 +168,19 @@ final class RootManager {
                 "  esac\n" +
                 "done\n" +
                 "sleep 1\n" +
-                "if command -v setsid >/dev/null 2>&1; then\n" +
-                "  setsid nohup sh $DIR/run.sh >/dev/null 2>&1 </dev/null &\n" +
-                "else\n" +
-                "  nohup sh $DIR/run.sh >/dev/null 2>&1 </dev/null &\n" +
-                "fi\n" +
+                "(nohup sh $DIR/run.sh >/dev/null 2>&1 </dev/null &)\n" +
+                "echo \"[start] launched\" >> $DIR/run.log\n" +
                 "sleep 2\n" +
                 // 找真实 pid（走 /proc cmdline 前缀，不能用 ps|grep —— 会抓到 su 自己）
                 "PID=\n" +
-                "for p in /proc/[0-9]*; do\n" +
-                "  pid=${p#/proc/}\n" +
-                "  cmd=$(tr '\\0' ' ' < $p/cmdline 2>/dev/null) || continue\n" +
-                "  case \"$cmd\" in \"$DIR/frpeasy-agent\"*) PID=$pid; break ;; esac\n" +
+                "j=0\n" +
+                "while [ $j -lt 10 ] && [ -z \"$PID\" ]; do\n" +
+                "  for p in /proc/[0-9]*; do\n" +
+                "    pid=${p#/proc/}\n" +
+                "    cmd=$(tr '\\0' ' ' < $p/cmdline 2>/dev/null) || continue\n" +
+                "    case \"$cmd\" in \"$DIR/frpeasy-agent\"*) PID=$pid; break ;; esac\n" +
+                "  done\n" +
+                "  [ -n \"$PID\" ] || { j=$((j+1)); sleep 1; }\n" +
                 "done\n" +
                 "if [ -n \"$PID\" ]; then echo $PID > $DIR/agent.pid; echo PID=$PID; else echo PID_NOT_FOUND; fi\n" +
                 // 开机自启：Magisk / KernelSU / APatch 都有 service.d，在 late_start 执行
