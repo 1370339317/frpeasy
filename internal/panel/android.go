@@ -70,6 +70,10 @@ func (p *Panel) androidApkHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/vnd.android.package-archive")
 	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
 	w.Header().Set("Content-Length", fmt.Sprint(fileSize(dst)))
+	// 禁止浏览器缓存旧包：/android/apk 的 URL 永远不变，不加这个头的话手机会
+	// 直接拿本地缓存（旧版本）而不去问服务器，装了还是老的。
+	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+	w.Header().Set("Pragma", "no-cache")
 	http.ServeFile(w, r, dst)
 }
 
@@ -179,7 +183,7 @@ small{color:#7a8494}
 <p><small>如果点 ② 没有跳出 App：先确认 APK 已安装（部分浏览器会拦截自定义 scheme 的跳转）；
 也可以在复制下面这段文字后回到 App —— 它会自动识别剪贴板并填好。</small></p>
 <code>%s</code>
-<p><small>面板地址：%s</small></p>
+<p><small>面板地址：%s　·　当前版本：v%s</small></p>
 <script>
 // 页面加载后自动尝试拉起 App（已安装时直接跳过去，省掉一次点击）。
 // 浏览器可能因为没有用户手势而拦截，所以上面那个按钮必须保留。
@@ -190,5 +194,6 @@ setTimeout(function () {
 </body></html>`,
 		html.EscapeString(apk), html.EscapeString(deep),
 		html.EscapeString(deep), html.EscapeString(p.resolvePanelBase(r)),
+		html.EscapeString(strings.TrimPrefix(p.version, "v")),
 		html.EscapeString(`"`+deep+`"`))
 }

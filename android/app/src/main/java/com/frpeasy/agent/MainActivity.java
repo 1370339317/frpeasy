@@ -112,7 +112,7 @@ public class MainActivity extends Activity {
         root.setPadding(pad, pad, pad, pad);
 
         TextView title = new TextView(this);
-        title.setText("frpeasy 端口映射");
+        title.setText("frpeasy 端口映射  v" + appVersion());
         title.setTextSize(20);
         title.setPadding(0, 0, 0, dp(8));
         root.addView(title);
@@ -422,6 +422,15 @@ public class MainActivity extends Activity {
 
     private void toast(String s) {
         Toast.makeText(this, s, Toast.LENGTH_SHORT).show();
+    }
+
+    /** 当前安装包版本（来自 AndroidManifest versionName，CI 由 -PappVersion 注入）。 */
+    private String appVersion() {
+        try {
+            return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (Exception e) {
+            return "?";
+        }
     }
 
     private int dp(int v) {
