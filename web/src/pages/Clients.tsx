@@ -940,11 +940,11 @@ export function Clients() {
                       也可以直接到「隧道」页手填 host:port 建一条。
                     </div>
                   ) : (
-                    {/* 列数按**卡片自身宽度**算（auto-fill + minmax），不是按视口：
+                    /* 列数按**卡片自身宽度**算（auto-fill + minmax），不是按视口：
                         之前用 min-[560px]:grid-cols-2，1280 窗口下卡片只有 ~490px，
                         两列把每个条目的文字列挤到 107px，"Web(HTTP) · xxx.exe" 和
                         127.0.0.1:xxxxx 全被截断；820 分屏时更严重。
-                        300px 下限：卡片 490 → 1 列（整行够宽），卡片 ≥ 640 → 才分 2 列。 */}
+                        300px 下限：卡片 490 → 1 列（整行够宽），卡片 ≥ 640 → 才分 2 列。 */
                     <div className="grid gap-1.5 [grid-template-columns:repeat(auto-fill,minmax(300px,1fr))]">
                       {shown.map((s) => {
                         const used = usedAddrs.has(s.addr)
