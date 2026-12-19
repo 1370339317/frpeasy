@@ -940,12 +940,18 @@ export function Clients() {
                       也可以直接到「隧道」页手填 host:port 建一条。
                     </div>
                   ) : (
-                    <div className="grid gap-1.5 min-[560px]:grid-cols-2">
+                    {/* 列数按**卡片自身宽度**算（auto-fill + minmax），不是按视口：
+                        之前用 min-[560px]:grid-cols-2，1280 窗口下卡片只有 ~490px，
+                        两列把每个条目的文字列挤到 107px，"Web(HTTP) · xxx.exe" 和
+                        127.0.0.1:xxxxx 全被截断；820 分屏时更严重。
+                        300px 下限：卡片 490 → 1 列（整行够宽），卡片 ≥ 640 → 才分 2 列。 */}
+                    <div className="grid gap-1.5 [grid-template-columns:repeat(auto-fill,minmax(300px,1fr))]">
                       {shown.map((s) => {
                         const used = usedAddrs.has(s.addr)
                         return (
                           <div
                             key={s.addr}
+                            title={s.addr}
                             className={cx(
                               'flex items-center gap-2 rounded-[9px] border px-2.5 py-1.5 transition',
                               used
@@ -962,8 +968,16 @@ export function Clients() {
                               title={s.confidence >= 3 ? '高置信度：大概率是主服务' : '低置信度'}
                             />
                             <div className="min-w-0 flex-1">
-                              <div className="truncate text-[12.5px] font-medium">{s.name}</div>
-                              <div className="truncate font-mono text-[11px] text-dim">
+                              <div
+                                className="truncate text-[12.5px] font-medium"
+                                title={s.name}
+                              >
+                                {s.name}
+                              </div>
+                              <div
+                                className="truncate font-mono text-[11px] text-dim"
+                                title={s.addr}
+                              >
                                 {s.addr}
                               </div>
                             </div>
