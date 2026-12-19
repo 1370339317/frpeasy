@@ -415,12 +415,26 @@ func (c *Client) Run() error {
 	if c.frpc != nil {
 		c.frpc.killStray()
 	}
-	// 尝试用本地身份，失败则注册
+	// 尝试用本地身份，失败则注册。
+	//
+	// 首次注册失败**不能退出**：开机自启时网络往往还没就绪（Wi-Fi 还在扫描
+	// / 数据网还没拨上），一次失败就退出会让 agent 在没有外部守护的场景
+	// （root service.d、Linux systemd 重启策略=no）永远停摆。
+	// 这里退避重试直到成功；网络恢复后自然会注册上。
 	if err := c.loadState(); err != nil || c.agentID == "" {
-		if err := c.register(); err != nil {
-			return fmt.Errorf("注册失败: %w", err)
+		for attempt := 1; ; attempt++ {
+			rerr := c.register()
+			if rerr == nil {
+				log.Println("[agent] 已注册 agent_id=", c.agentID)
+				break
+			}
+			d := time.Duration(attempt) * 2 * time.Second
+			if d > 30*time.Second {
+				d = 30 * time.Second
+			}
+			log.Printf("[agent] 注册失败（第 %d 次，%s 后重试）: %v", attempt, d, rerr)
+			time.Sleep(d)
 		}
-		log.Println("[agent] 已注册 agent_id=", c.agentID)
 	} else {
 		// 复用已有身份，但面板地址可能在两次启动之间变过（设置里改了公网地址）。
 		// 顺手写回 state，保证「卸载前报备」打到的是当前地址。

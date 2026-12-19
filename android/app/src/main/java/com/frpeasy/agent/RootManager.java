@@ -12,19 +12,21 @@ import java.nio.charset.StandardCharsets;
  * Root 模式（su）：把 agent 脱离 App 进程托管给 root 守护。
  *
  * 为什么需要它：没有 root 时，agent 只能是 App 的子进程，系统一旦把 App 的进程组
- * 杀掉（厂商的省电策略、用户划掉任务、OOM），agent 和 frpc 一起没了；前台服务、
- * 唤醒锁、定时看门狗都只是在"争取不要被杀"。
+ * 杀掉（厂商的省电策略、用户划掉任务、OOM），agent 和 frpc 一起没了。
  *
  * 有 root 之后可以做到：
  *   1. 把二进制拷到 /data/local/tmp/frpeasy-root（普通应用的数据目录不允许 exec）
- *   2. nohup 启动，父进程退出不影响它
- *   3. 写 /data/adb/service.d/frpeasy-agent.sh，让 Magisk / KernelSU / APatch
- *      在开机时直接把它拉起来 —— 这条链路不经过任何 Android 组件调度
+ *   2. 写入 /data/adb/service.d/frpeasy-agent.sh，Magisk / KernelSU / APatch
+ *      在开机 late_start 阶段直接拉起（不经过 Android 组件调度）
+ *   3. run.sh 自带「等网络 + 守护循环」：开机早期网络没就绪时先等，agent 退出就重拉
  *
  * 2026-12-19 踩过的坑：第一版用 `pkill -f 'frpeasy-root/frpeasy-agent'` 停旧实例，
- * 而 su 的 cmdline 就是整段脚本、本身包含这个字符串，pkill 把自己杀掉 ——
- * 表现是"只有一个结束码 143，没有任何 frpc 日志"。现在一律按 /proc/<pid>/cmdline
- * 的**前缀**匹配，且跳过自身。
+ * 而 su 的 cmdline 就是整段脚本、本身包含这个字符串，pkill 把自己杀掉（exit=143）。
+ * 现在一律按 /proc/<pid>/cmdline 的**前缀**匹配，且跳过自身。
+ *
+ * 2026-12-20 踩过的坑：run.sh 只有一行 `exec agent`，开机时网络还没就绪，
+ * agent 首次注册失败直接退出，没有守护 → 开机自启"看起来根本没跑起来"。
+ * 现在 run.sh 是循环守护 + 等待 boot_completed/默认路由。
  *
  * 代价：需要用户在 Magisk 里授权 su；卸载 App 不会自动清掉 root 侧的文件。
  */
@@ -98,17 +100,32 @@ final class RootManager {
         String name = p.name.replace("'", "").replace("\n", " ");
         String server = p.server.replace("'", "");
 
-        // run.sh 里用单引号包参数（令牌是 hex，不含单引号；地址/名称已过滤）
+        // run.sh：等开机 + 等网络 + 守护循环。
+        // 开机 late_start 时 Wi-Fi/数据网常常还没起来，agent 首次注册会失败；
+        // 以前 exec 一次退出就没了，现在：先等到 boot_completed + 默认路由，
+        // 再循环启动（退出就等 5 秒重来）。
         String runSh =
                 "#!/system/bin/sh\n" +
                 "DIR=" + DIR + "\n" +
                 "export FRPEASY_FRPC=$DIR/frpc\n" +
-                "exec $DIR/frpeasy-agent -server '" + server + "' -token '" + p.token +
-                "' -data $DIR/data -name '" + name + "' >> $DIR/agent.log 2>&1\n";
+                "i=0\n" +
+                "while [ $i -lt 120 ]; do\n" +
+                "  b=$(getprop sys.boot_completed 2>/dev/null)\n" +
+                "  r=$(cat /proc/net/route 2>/dev/null | awk 'NR>1 && $2==\"00000000\"{print 1;exit}')\n" +
+                "  if [ \"$b\" = \"1\" ] && [ \"$r\" = \"1\" ]; then break; fi\n" +
+                "  i=$((i+1)); sleep 2\n" +
+                "done\n" +
+                "while true; do\n" +
+                "  $DIR/frpeasy-agent -server '" + server + "' -token '" + p.token +
+                "' -data $DIR/data -name '" + name + "' >> $DIR/agent.log 2>&1\n" +
+                "  code=$?\n" +
+                "  echo \"[run.sh] agent exited code=$code, restart in 5s\" >> $DIR/agent.log\n" +
+                "  sleep 5\n" +
+                "done\n";
 
         String bootSh =
                 "#!/system/bin/sh\n" +
-                "(sleep 15; nohup sh " + DIR + "/run.sh >/dev/null 2>&1 </dev/null) &\n" +
+                "(nohup sh " + DIR + "/run.sh >/dev/null 2>&1 </dev/null &)\n" +
                 "exit 0\n";
 
         File runFile;
@@ -121,6 +138,7 @@ final class RootManager {
         }
 
         // 注意：脚本里**不能出现** pkill -f 之类的自匹配写法（见类注释）。
+        // 停旧实例时要连 run.sh 的守护 shell 一起停，否则它会把 agent 再拉起来。
         String script =
                 "set -e\n" +
                 "DIR=" + DIR + "\n" +
@@ -130,22 +148,29 @@ final class RootManager {
                 "chmod 755 $DIR/frpeasy-agent $DIR/frpc\n" +
                 "cp -f '" + runFile.getAbsolutePath() + "' $DIR/run.sh\n" +
                 "chmod 755 $DIR/run.sh\n" +
-                // 停旧实例：只认 /proc/<pid>/cmdline 以 $DIR/frpeasy-agent 开头的进程
                 "for p in /proc/[0-9]*; do\n" +
                 "  pid=${p#/proc/}\n" +
                 "  [ \"$pid\" = \"$$\" ] && continue\n" +
                 "  cmd=$(tr '\\0' ' ' < $p/cmdline 2>/dev/null) || continue\n" +
-                "  case \"$cmd\" in $DIR/frpeasy-agent*) kill $pid 2>/dev/null || true ;; esac\n" +
+                "  case \"$cmd\" in\n" +
+                "    \"$DIR/frpeasy-agent\"*) kill $pid 2>/dev/null || true ;;\n" +
+                "    \"sh $DIR/run.sh\"*) kill $pid 2>/dev/null || true ;;\n" +
+                "    \"/system/bin/sh $DIR/run.sh\"*) kill $pid 2>/dev/null || true ;;\n" +
+                "  esac\n" +
                 "done\n" +
                 "sleep 1\n" +
-                "nohup sh $DIR/run.sh >/dev/null 2>&1 </dev/null &\n" +
-                "sleep 1\n" +
-                // 找真实 pid
+                "if command -v setsid >/dev/null 2>&1; then\n" +
+                "  setsid nohup sh $DIR/run.sh >/dev/null 2>&1 </dev/null &\n" +
+                "else\n" +
+                "  nohup sh $DIR/run.sh >/dev/null 2>&1 </dev/null &\n" +
+                "fi\n" +
+                "sleep 2\n" +
+                // 找真实 pid（走 /proc cmdline 前缀，不能用 ps|grep —— 会抓到 su 自己）
                 "PID=\n" +
                 "for p in /proc/[0-9]*; do\n" +
                 "  pid=${p#/proc/}\n" +
                 "  cmd=$(tr '\\0' ' ' < $p/cmdline 2>/dev/null) || continue\n" +
-                "  case \"$cmd\" in $DIR/frpeasy-agent*) PID=$pid; break ;; esac\n" +
+                "  case \"$cmd\" in \"$DIR/frpeasy-agent\"*) PID=$pid; break ;; esac\n" +
                 "done\n" +
                 "if [ -n \"$PID\" ]; then echo $PID > $DIR/agent.pid; echo PID=$PID; else echo PID_NOT_FOUND; fi\n" +
                 // 开机自启：Magisk / KernelSU / APatch 都有 service.d，在 late_start 执行
@@ -162,14 +187,18 @@ final class RootManager {
         return execSu(script);
     }
 
-    /** 停掉 root 守护并删除开机脚本。 */
+    /** 停掉 root 守护（含 run.sh 的守护循环）并删除开机脚本。 */
     static String stop() {
         String script =
                 "D=" + DIR + "\n" +
                 "for p in /proc/[0-9]*; do\n" +
                 "  pid=${p#/proc/}\n" +
                 "  cmd=$(tr '\\0' ' ' < $p/cmdline 2>/dev/null) || continue\n" +
-                "  case \"$cmd\" in $D/frpeasy-agent*) kill $pid 2>/dev/null || true ;; esac\n" +
+                "  case \"$cmd\" in\n" +
+                "    \"$D/frpeasy-agent\"*) kill $pid 2>/dev/null || true ;;\n" +
+                "    \"sh $D/run.sh\"*) kill $pid 2>/dev/null || true ;;\n" +
+                "    \"/system/bin/sh $D/run.sh\"*) kill $pid 2>/dev/null || true ;;\n" +
+                "  esac\n" +
                 "done\n" +
                 "rm -f /data/adb/service.d/frpeasy-agent.sh\n" +
                 "rm -f $D/agent.pid\n" +
