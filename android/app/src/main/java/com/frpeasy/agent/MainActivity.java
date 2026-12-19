@@ -33,6 +33,7 @@ public class MainActivity extends Activity {
     private EditText edToken;
     private EditText edName;
     private CheckBox cbAuto;
+    private CheckBox cbRoot;
     private TextView tvStatus;
     private TextView tvLog;
     private ScrollView logScroll;
@@ -131,11 +132,16 @@ public class MainActivity extends Activity {
         cbAuto.setChecked(true);
         root.addView(cbAuto);
 
+        cbRoot = new CheckBox(this);
+        cbRoot.setText("Root 守护（su，强保活，重启后仍生效）");
+        root.addView(cbRoot);
+
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setPadding(0, dp(12), 0, dp(8));
         row.addView(button("开始", v -> startAgent()));
         row.addView(button("停止", v -> stopAgent()));
+        row.addView(button("应用 Root 守护", v -> applyRootMode()));
         root.addView(row);
 
         LinearLayout row2 = new LinearLayout(this);
@@ -189,6 +195,7 @@ public class MainActivity extends Activity {
         edToken.setText(p.token);
         edName.setText(p.name);
         cbAuto.setChecked(p.autoStart);
+        cbRoot.setChecked(Prefs.rootMode(this));
     }
 
     /** 深链预填：frpeasy://setup?server=http://x:28080&token=abc */
@@ -229,6 +236,11 @@ public class MainActivity extends Activity {
         }
         Prefs.save(this, server, token, name, cbAuto.isChecked());
 
+        if (cbRoot.isChecked()) {
+            // 交给 root 守护：它脱离 App 进程，App 被杀也不受影响
+            applyRootMode();
+            return;
+        }
         Intent svc = new Intent(this, AgentService.class).setAction(AgentService.ACTION_START);
         if (Build.VERSION.SDK_INT >= 26) {
             startForegroundService(svc);
@@ -236,6 +248,62 @@ public class MainActivity extends Activity {
             startService(svc);
         }
         toast("已启动，正在连接面板");
+    }
+
+    /**
+     * 启用 / 停用 Root 守护（su）。
+     *
+     * 所有 su 调用都在后台线程：首次调用会弹 Magisk 授权框，在 UI 线程等会 ANR。
+     */
+    private void applyRootMode() {
+        final boolean want = cbRoot.isChecked();
+        if (!want) {
+            new Thread(() -> {
+                String out = RootManager.stop();
+                Prefs.setRootMode(MainActivity.this, false);
+                runOnUiThread(() -> {
+                    appendLog(out);
+                    toast("已停止 Root 守护");
+                });
+            }, "root-stop").start();
+            return;
+        }
+        new Thread(() -> {
+            if (!RootManager.available()) {
+                runOnUiThread(() -> {
+                    cbRoot.setChecked(false);
+                    toast("未检测到 su（需要 Magisk / KernelSU 授权）");
+                });
+                return;
+            }
+            Prefs p = Prefs.load(MainActivity.this);
+            if (p.server.isEmpty() || p.token.isEmpty()) {
+                runOnUiThread(() -> toast("请先填写面板地址与安装令牌"));
+                return;
+            }
+            String out = RootManager.start(MainActivity.this, p);
+            boolean ok = out.contains("ROOT_START_OK");
+            Prefs.setRootMode(MainActivity.this, ok);
+            if (ok) {
+                // 停掉普通前台服务里的那份，避免同一设备两个 agent
+                Intent stop = new Intent(MainActivity.this, AgentService.class)
+                        .setAction(AgentService.ACTION_STOP);
+                startService(stop);
+            }
+            runOnUiThread(() -> {
+                appendLog(out);
+                toast(ok ? "Root 守护已启动" : "Root 守护启动失败，见日志");
+            });
+        }, "root-start").start();
+    }
+
+    private void appendLog(String text) {
+        if (text == null || text.trim().isEmpty()) {
+            return;
+        }
+        for (String line : text.split("\n")) {
+            AgentService.appendLog("[root] " + line);
+        }
     }
 
     private void stopAgent() {
@@ -305,7 +373,8 @@ public class MainActivity extends Activity {
                     sb.append(l).append('\n');
                 }
                 tvLog.setText(sb.toString());
-                tvStatus.setText(AgentService.isRunning() ? "状态：运行中" : "状态：未运行");
+                tvStatus.setText((AgentService.isRunning() ? "状态：运行中" : "状态：未运行")
+                        + (Prefs.rootMode(MainActivity.this) ? " · Root 守护已启用" : ""));
                 logScroll.post(() -> logScroll.fullScroll(View.FOCUS_DOWN));
                 h.postDelayed(this, 1000);
             }

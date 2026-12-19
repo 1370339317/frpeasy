@@ -13,6 +13,13 @@ public class BootReceiver extends BroadcastReceiver {
         if (!p.autoStart || p.server.isEmpty() || p.token.isEmpty()) {
             return;
         }
+        WatchdogReceiver.schedule(ctx);
+        if (Prefs.rootMode(ctx)) {
+            final android.content.Context app = ctx.getApplicationContext();
+            final Prefs cfg = p;
+            new Thread(() -> RootManager.start(app, cfg), "root-boot").start();
+            return;
+        }
         Intent svc = new Intent(ctx, AgentService.class).setAction(AgentService.ACTION_START);
         if (Build.VERSION.SDK_INT >= 26) {
             ctx.startForegroundService(svc);

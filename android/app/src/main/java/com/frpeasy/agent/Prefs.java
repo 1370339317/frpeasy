@@ -37,6 +37,15 @@ final class Prefs {
                 .apply();
     }
 
+    /** 是否启用 Root 守护（su）。 */
+    static boolean rootMode(Context c) {
+        return c.getSharedPreferences(FILE, Context.MODE_PRIVATE).getBoolean("root_mode", false);
+    }
+
+    static void setRootMode(Context c, boolean v) {
+        c.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit().putBoolean("root_mode", v).apply();
+    }
+
     static String defaultName() {
         String m = android.os.Build.MANUFACTURER == null ? "" : android.os.Build.MANUFACTURER;
         String d = android.os.Build.MODEL == null ? "android" : android.os.Build.MODEL;

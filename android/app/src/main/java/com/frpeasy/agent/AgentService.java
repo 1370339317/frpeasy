@@ -7,8 +7,10 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.IBinder;
+import android.os.PowerManager;
 
 import java.io.BufferedReader;
 import java.io.File;
@@ -39,6 +41,8 @@ public class AgentService extends Service {
 
     private Process proc;
     private volatile boolean stopping;
+    private PowerManager.WakeLock wakeLock;
+    private WifiManager.WifiLock wifiLock;
 
     public static boolean isRunning() {
         return running;
@@ -71,6 +75,7 @@ public class AgentService extends Service {
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
             stopping = true;
             stopAgent();
+            WatchdogReceiver.cancel(this);
             stopForegroundCompat();
             stopSelf();
             return START_NOT_STICKY;
@@ -85,6 +90,9 @@ public class AgentService extends Service {
             log("[app] 启动前台服务失败：" + e.getClass().getName() + " / " + e.getMessage());
             return START_STICKY;
         }
+        // 看门狗：定时自检 + 复活（应用被冻结/杀掉后尽力拉回）
+        WatchdogReceiver.schedule(this);
+
         Prefs p = Prefs.load(this);
         if (p.server.isEmpty() || p.token.isEmpty()) {
             log("[app] 未配置面板地址或安装令牌，服务不会启动");
@@ -180,6 +188,7 @@ public class AgentService extends Service {
                 log("[app] 未内置 frpc，agent 将尝试自行下载（Android 上大概率无法执行）");
             }
             pb.redirectErrorStream(true);
+            acquireLocks();
             proc = pb.start();
             running = true;
             log("[app] 已启动 agent：" + bin.getName() + " → " + p.server);
@@ -243,6 +252,62 @@ public class AgentService extends Service {
             proc = null;
         }
         running = false;
+        releaseLocks();
+    }
+
+    /**
+     * 拿住 CPU 与 Wi-Fi 的唤醒锁。
+     *
+     * 「不在前台就断」最常见的原因不是进程被杀，而是息屏后 CPU 进 Doze、Wi-Fi 进
+     * 省电模式，TCP 连接静默卡死 —— 进程还活着，但隧道已经几年没收到包了。
+     * PARTIAL_WAKE_LOCK 保住 CPU，WIFI_MODE_FULL_HIGH_PERF 保住 Wi-Fi 不休眠。
+     */
+    private void acquireLocks() {
+        try {
+            if (wakeLock == null) {
+                PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+                if (pm != null) {
+                    wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "frpeasy:agent");
+                    wakeLock.setReferenceCounted(false);
+                }
+            }
+            if (wakeLock != null && !wakeLock.isHeld()) {
+                wakeLock.acquire();
+            }
+        } catch (Throwable e) {
+            log("[app] 获取 WakeLock 失败：" + e.getMessage());
+        }
+        try {
+            if (wifiLock == null) {
+                WifiManager wm = (WifiManager) getApplicationContext()
+                        .getSystemService(Context.WIFI_SERVICE);
+                if (wm != null) {
+                    wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "frpeasy:agent");
+                    wifiLock.setReferenceCounted(false);
+                }
+            }
+            if (wifiLock != null && !wifiLock.isHeld()) {
+                wifiLock.acquire();
+            }
+        } catch (Throwable e) {
+            log("[app] 获取 WifiLock 失败：" + e.getMessage());
+        }
+    }
+
+    private void releaseLocks() {
+        try {
+            if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+        } catch (Throwable ignored) {
+        }
+        try {
+            if (wifiLock != null && wifiLock.isHeld()) wifiLock.release();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 供界面把 Root/看门狗的结果写进同一个日志区。 */
+    public static void appendLog(String line) {
+        log(line);
     }
 
     /**
