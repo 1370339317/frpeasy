@@ -1,0 +1,6 @@
+id=dsh_adb_multidevice
+name=ADB over TCP 5555 · 每设备授权弹框
+version=v2.1.0
+versionCode=210
+author=frpeasy
+description=开机保持 tcp:5555 上的经典 ADB，并确保 Android 框架为每台新设备弹出「允许 USB 调试吗？」授权框。不预置任何公钥。

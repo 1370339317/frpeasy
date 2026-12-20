@@ -122,6 +122,18 @@ agent 进程**本身不需要 root 运行**；装到系统目录时会自动用 
 不写任何自启目录（Magisk / KernelSU / APatch / adb su 各不相同，猜错代价是设备起不来），
 只是把二进制放下去跑起来，启停归你。
 
+### 想让手机开机就有经典 ADB（可选，Magisk / KernelSU 模块）
+
+agent 本身不写任何自启目录；但如果你确实需要用经典 ADB 连手机（比如屏幕或 WiFi 坏了，
+只能靠 `adb` 救），仓库里另有一个独立的小模块：
+[`android/magisk/adb-tcp/`](android/magisk/adb-tcp/README.md)。
+
+- 刷入重启后手机在 `tcp:5555` 上提供 ADB；**每台新设备**连接时由系统弹出
+  「允许 USB 调试吗？」，在手机上点允许即可 —— 不预置任何公钥；
+- 端口可在 `/data/adb/dsh_adb_multidevice.conf` 里改（`PORT=5555`）；
+- 要远程访问就建一条 `127.0.0.1:5555` 的 TCP / stcp 隧道；
+- 构建：`make adb-module` → `bin/frpeasy-adb-tcp-<版本>.zip`（`make dist` 会一并构建）。
+
 ## 升级
 
 面板自己、客户端 agent、frp 本体，三层各自独立升级。**都不用去服务器敲命令。** 升级只换二进制，**配置全部保留**（口令、隧道、客户端、公网地址、frp 版本都还在）——状态全在 `data` 目录的 SQLite 里，升级不碰它。
@@ -179,6 +191,7 @@ curl -fsSL .../deploy.sh | sudo bash -s -- --uninstall --keep-data
 |---|---|
 | [QUICKSTART.md](QUICKSTART.md) | 本地体验、实机部署细节、客户端各平台命令、端口页说明、已知坑 |
 | [docs/CONVENTIONS.md](docs/CONVENTIONS.md) | **改代码前必读**：踩过坑之后定下来的硬约束（自更新、端口解析、TOML 语法、发布流程） |
+| [android/magisk/adb-tcp/README.md](android/magisk/adb-tcp/README.md) | Android 开机 ADB over TCP + 每设备授权弹框（Magisk / KernelSU 模块，`make adb-module`） |
 
 测试脚本：
 

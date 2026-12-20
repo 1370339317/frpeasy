@@ -493,3 +493,42 @@ Android 上的 agent **不注册任何自启、不挂看护循环**,只是把二
 - `--keep-data`:只保留 `frpeasy.db*`。`bin/` 是二进制缓存、`update/` 是自更新临时文件、
   `*.log` 是日志 —— 全部可重建,留着只是白占空间。「保留配置」就该只保留配置。
 - 客户端卸载:删自启、二进制、整个数据目录(含 frpc 缓存与 `agent.state`)。
+
+---
+
+## J. Android ADB over TCP 模块（`android/magisk/adb-tcp`）
+
+这是与 agent 无关的独立 Magisk/KernelSU 模块（源码在 `android/magisk/adb-tcp/`，
+`make adb-module` 打成 `bin/frpeasy-adb-tcp-<版本>.zip`；`make dist` 会顺带构建，
+Release 的 `bin/frpeasy-*` 通配会自动带上它，`genmanifest` 只认平台二进制会跳过它）。
+改它之前记住：
+
+### J1. 不预置公钥
+
+`/data/misc/adb/adb_keys` 里塞一把 key 只放行那一台设备，换设备还是连不上，**不能**
+作为模块方案。模块的承诺是「每台新设备各自弹系统授权框」；把它改成预置 key 就是功能退步。
+
+### J2. 弹框的前提是框架授权线程在跑
+
+`AdbDebuggingManager` 里连 `adbd` seqpacket socket 的线程只在
+`AdbService.setAdbEnabled(true, USB)` 时才启动。该状态来自 `persist.sys.usb.config`
+含 `adb`（开机读）或 `Settings.Global.ADB_ENABLED` 变化（设置页 / `settings put`）。
+只 root `start adbd` 时框架线程不存在，`PK` 没人收 → 永远 `unauthorized`、不弹框。
+所以 `post-fs-data.sh` 必须把 `adb` 写进 `persist.sys.usb.config`，`service.sh` 必须让
+`adb_enabled` 走一次 `0 → 1`。
+
+### J3. `service.adb.tcp.port` 不能归零
+
+Android 16 的 `UsbDebuggingActivity` 在 `service.adb.tcp.port == 0` 时会注册 USB 断开
+接收器把授权框自己关掉。模块始终让 `service.adb.tcp.port` 为非 0 的 `PORT`
+（`persist.adb.tcp.port` 管重启后的默认值，`service.*` 管当前 adbd）。
+
+### J4. 不用 awk
+
+部分 Android 环境没有 `awk`（agent 的 run.sh 在这上面踩过）。端口监听检测用
+`grep /proc/net/tcp`（状态 0A）；配置解析用 `sed`。
+
+### J5. 版本号独立
+
+模块版本以 `module.prop` 的 `version` 为准，与面板 `VERSION` 无关；zip 名取它。
+`dist` 里 `adb-module` 排在 `manifest` 前面不影响清单，别把模块 zip 塞进 manifest 资产。

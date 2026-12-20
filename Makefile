@@ -39,7 +39,7 @@ BUILD_FLAGS := -trimpath
 # 文档自检脚本用 Python 跑（不引入额外依赖，Linux/macOS/Windows 都有）。
 PYTHON ?= python3
 
-.PHONY: all build stage-local web web-install web-dev dev-ui build-alpine build-alpine-amd64 build-alpine-arm64 build-arm build-386 build-windows build-android stage-agent manifest check-manifest check-docs check-web-deps bundle dist run tidy clean
+.PHONY: all build stage-local web web-install web-dev dev-ui build-alpine build-alpine-amd64 build-alpine-arm64 build-arm build-386 build-windows build-android stage-agent manifest check-manifest check-docs check-web-deps bundle adb-module dist run tidy clean
 
 all: build
 
@@ -187,8 +187,15 @@ check-web-deps:
 bundle:
 	bash tools/make_bundle.sh $(BIN_DIR) $(VERSION) $(BIN_DIR)/bundles "$(UPDATE_BASE)"
 
-# 一条命令做出可发布的目录：全部平台产物 + 清单 + 绿色包
-dist: build-alpine manifest bundle
+# Android ADB over TCP 模块（Magisk / KernelSU），源码在 android/magisk/adb-tcp。
+# zip 名用模块自己的版本（module.prop 的 version），与面板版本无关；带 frpeasy- 前缀，
+# 这样 Release 的 bin/frpeasy-* 通配符会自动把它带上。genmanifest 只认平台二进制，
+# 会跳过它（打印一行「无法识别的文件」），不影响 check-manifest。
+adb-module:
+	PYTHON=$(PYTHON) bash tools/make_adb_module.sh android/magisk/adb-tcp $(BIN_DIR)
+
+# 一条命令做出可发布的目录：全部平台产物 + 清单 + 绿色包 + Android ADB 模块
+dist: build-alpine adb-module manifest bundle
 	@echo ""
 	@$(MAKE) --no-print-directory check-manifest
 	@echo "发布目录 $(BIN_DIR)/ 已就绪（含 manifest.json，已校验）。"
