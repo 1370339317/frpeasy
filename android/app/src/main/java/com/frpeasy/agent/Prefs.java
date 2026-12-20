@@ -43,7 +43,18 @@ final class Prefs {
     }
 
     static void setRootMode(Context c, boolean v) {
-        c.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit().putBoolean("root_mode", v).apply();
+        android.content.SharedPreferences.Editor e =
+                c.getSharedPreferences(FILE, Context.MODE_PRIVATE).edit();
+        e.putBoolean("root_mode", v);
+        // 记住这台设备曾经启用过 Root 守护：开机清理残留时只在此时才去调 su，
+        // 普通设备（从没用过 root）开机路径完全不碰 su，避免 Magisk 弹窗拖慢自启。
+        if (v) e.putBoolean("root_ever", true);
+        e.apply();
+    }
+
+    /** 这台设备是否曾经启用过 Root 守护（用于开机时判断要不要清理 root 残留）。 */
+    static boolean rootEver(Context c) {
+        return c.getSharedPreferences(FILE, Context.MODE_PRIVATE).getBoolean("root_ever", false);
     }
 
     static String defaultName() {
