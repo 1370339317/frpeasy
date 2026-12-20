@@ -23,8 +23,6 @@ public class BootReceiver extends BroadcastReceiver {
         if (!p.autoStart || p.server.isEmpty() || p.token.isEmpty()) {
             return;
         }
-        WatchdogReceiver.schedule(ctx);
-
         if (Prefs.rootMode(ctx)) {
             final PendingResult pr = goAsync();
             final Context app = ctx.getApplicationContext();
@@ -48,6 +46,7 @@ public class BootReceiver extends BroadcastReceiver {
                 try {
                     RootManager.stop();
                     RootManager.adoptRootStateToApp(app);
+                    WatchdogReceiver.schedule(app);
                     startService(ctx, app);
                 } finally {
                     pr.finish();
@@ -55,6 +54,7 @@ public class BootReceiver extends BroadcastReceiver {
             }, "boot-cleanup").start();
             return;
         }
+        WatchdogReceiver.schedule(ctx);
         startService(ctx, ctx.getApplicationContext());
     }
 

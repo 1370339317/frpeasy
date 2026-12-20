@@ -44,6 +44,10 @@ final class RootManager {
 
     static final String DIR = "/data/local/tmp/frpeasy-root";
 
+    // start/stop 串行化：两处同时调用（用户点开始 + 看门狗 + 开机广播）时，
+    // 两份 kill→launch 脚本会交错执行，互相把对方刚拉起的进程杀掉。
+    private static final Object LOCK = new Object();
+
     private RootManager() {}
 
     /** 执行一段以 root 身份运行的脚本，返回合并后的输出。 */
@@ -100,6 +104,12 @@ final class RootManager {
 
     /** 把二进制放到可执行目录、生成 run.sh、拉起守护并写入开机脚本。 */
     static String start(Context ctx, Prefs p) {
+        synchronized (LOCK) {
+            return startLocked(ctx, p);
+        }
+    }
+
+    private static String startLocked(Context ctx, Prefs p) {
         String nativeDir = ctx.getApplicationInfo().nativeLibraryDir;
         String agent = new File(nativeDir, "libfrpeasy_agent.so").getAbsolutePath();
         String frpc = new File(nativeDir, "libfrpcexec.so").getAbsolutePath();
@@ -273,6 +283,12 @@ final class RootManager {
 
     /** 停掉 root 守护（含 run.sh 的守护循环）并删除开机脚本。 */
     static String stop() {
+        synchronized (LOCK) {
+            return stopLocked();
+        }
+    }
+
+    private static String stopLocked() {
         String script =
                 "D=" + DIR + "\n" +
                 "for p in /proc/[0-9]*; do\n" +

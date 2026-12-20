@@ -415,6 +415,9 @@ public class MainActivity extends Activity {
                 Intent stop = new Intent(MainActivity.this, AgentService.class)
                         .setAction(AgentService.ACTION_STOP);
                 startService(stop);
+                // root 模式由 run.sh 做 5 秒级守护循环；App 侧的闹钟/Job 看门狗必须撤掉，
+                // 否则它每次触发都会走 RootManager.start（先杀后拉），把隧道打断。
+                WatchdogReceiver.cancel(MainActivity.this);
             }
             runOnUiThread(() -> {
                 appendLog(out);
@@ -526,7 +529,7 @@ public class MainActivity extends Activity {
                 }
                 tvLog.setText(sb.toString());
                 pumpTick++;
-                if (Prefs.rootMode(MainActivity.this) && pumpTick % 10 == 0 && !rootProbeBusy) {
+                if (Prefs.rootMode(MainActivity.this) && pumpTick % 30 == 0 && !rootProbeBusy) {
                     rootProbeBusy = true;
                     new Thread(() -> {
                         rootAlive = RootManager.isRunning() ? 1 : 0;

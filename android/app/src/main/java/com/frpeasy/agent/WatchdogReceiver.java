@@ -13,12 +13,16 @@ import android.os.Build;
 /**
  * 看门狗：定时检查 agent 是否还活着，不在就拉起来。
  *
- * 两条独立链路，任意一条能跑起来就够：
- *   1. AlarmManager.setAndAllowWhileIdle（5 分钟一次，Doze 下也允许唤醒）
- *   2. JobScheduler 周期任务（15 分钟一次，setPersisted 重启后仍有效）
+ * 2026-12-20 事故（root 模式「经常掉」的真凶）：
+ *   旧实现的 revive() 在 root 模式下**无条件**调用 RootManager.start()，而 start() 会先
+ *   杀掉旧 agent 再重拉。WatchdogJob.onStartJob 又在主线程同步跑它（execSu 阻塞 10 秒以上），
+ *   JobScheduler 判 "timed out while starting" 并重试，于是每 10~20 秒就把 root agent
+ *   杀一次、重拉一次，ADB 隧道跟着反复掉线。
  *
- * 它们只是在"争取复活"。真正的保活仍然依赖：
- *   前台服务 + 唤醒锁 + Wi-Fi 锁 + Doze 白名单 + 厂商自启动白名单。
+ * 现在：
+ *   1. root 模式下先 isRunning()，活着就什么都不做（绝不无谓重启）；
+ *   2. 所有 su 调用都在后台线程（onReceive 用 goAsync，JobService 用线程 + jobFinished）；
+ *   3. root 模式不再安排这条看门狗（run.sh 自己就是 5 秒级守护循环）。
  */
 public class WatchdogReceiver extends BroadcastReceiver {
 
@@ -28,8 +32,25 @@ public class WatchdogReceiver extends BroadcastReceiver {
 
     @Override
     public void onReceive(Context ctx, Intent intent) {
-        revive(ctx);
-        schedule(ctx);
+        final Context app = ctx.getApplicationContext();
+        Prefs p = Prefs.load(app);
+        if (p.server.isEmpty() || p.token.isEmpty()) {
+            return;
+        }
+        if (Prefs.rootMode(app)) {
+            // su 是慢操作：必须 goAsync + 后台线程，否则进程可能在完成前被回收
+            final PendingResult pr = goAsync();
+            new Thread(() -> {
+                try {
+                    reviveRoot(app, p);
+                } finally {
+                    pr.finish();
+                }
+            }, "watchdog-root").start();
+            return;
+        }
+        revive(app);
+        schedule(app);
     }
 
     /** 若服务没在跑就拉起（App 被系统冻结/杀掉后由看门狗触发）。 */
@@ -39,7 +60,7 @@ public class WatchdogReceiver extends BroadcastReceiver {
             return;
         }
         if (Prefs.rootMode(ctx)) {
-            RootManager.start(ctx, p);
+            reviveRoot(ctx, p);
             return;
         }
         if (AgentService.isRunning()) {
@@ -57,8 +78,25 @@ public class WatchdogReceiver extends BroadcastReceiver {
         }
     }
 
-    /** 安排下一次检查（同时刷新 JobScheduler）。 */
+    /**
+     * root 模式下的看门狗：**只在守护真的不在时才启动**。
+     * 用 isRunning()（读 /proc cmdline）判断，活着直接返回 —— 不允许"先杀再拉"。
+     */
+    static void reviveRoot(Context ctx, Prefs p) {
+        try {
+            if (RootManager.isRunning()) {
+                return;
+            }
+            RootManager.start(ctx.getApplicationContext(), p);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    /** 安排下一次检查（同时刷新 JobScheduler）。只给非 root 模式用。 */
     static void schedule(Context ctx) {
+        if (Prefs.rootMode(ctx)) {
+            return;
+        }
         try {
             AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
             if (am != null) {

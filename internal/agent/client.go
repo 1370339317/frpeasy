@@ -271,8 +271,19 @@ func (c *Client) heartbeat(statuses []shared.TunnelStatus) (*shared.HeartbeatRes
 //
 // 只传尾部而不是整份文件：一个跑了几天的客户端日志有 4MB，传上来既慢又没用 ——
 // 排障要看的永远是"最近发生什么"。
+// androidRootRunLog 是 Android root 守护（run.sh）写的启停流水。
+//
+// 它不在 agent 的 dataDir 里，但 agent 本身以 root 运行，能直接读。
+// 排障时「agent 是谁杀的、什么时候被拉起来的」全在这份文件里 —— 2026-12-20
+// 定位「每 10~20 秒被杀一次」靠的就是它（`[start] launched` 与 `[run.sh] start`
+// 的成对出现说明有人在反复调用 RootManager.start）。
+const androidRootRunLog = "/data/local/tmp/frpeasy-root/run.log"
+
 func (c *Client) uploadLog(reqID string) error {
 	content := TailLog(filepath.Join(c.dataDir, agentLogName), maxUploadLogBytes)
+	if extra := strings.TrimRight(TailLog(androidRootRunLog, 8<<10), "\n"); strings.TrimSpace(extra) != "" {
+		content += "\n--- root 守护日志（" + androidRootRunLog + " 末尾）---\n" + extra + "\n"
+	}
 	if strings.TrimSpace(content) == "" {
 		// 空日志也要回一句：否则面板那边永远是"等待中"，用户会以为是网络问题。
 		content = "（本地日志为空：agent 刚启动，或数据目录不可写 —— 检查 " +

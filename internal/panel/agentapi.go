@@ -68,6 +68,24 @@ func (p *Panel) agentConfigHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "凭据无效", http.StatusUnauthorized)
 		return
 	}
+	// 上线自动回传日志：GetAgent 里的 TTL 判定会把「心跳过期」的客户端标成
+	// offline。此时它还能来拉配置，说明刚重新连上 —— 自动排一个日志请求，
+	// 随这次配置一起下发，客户端立刻回传尾部日志。这样"掉线原因"不需要人
+	// 再去点「查看日志」，它自己上线就把现场送上来。
+	// 已有待答复请求（用户手点的）时不覆盖。
+	// 两分钟内刚回传过就不再要：心跳失败但配置通道还通时，
+	// 否则每 15 秒都会重新排一次、反复上传同一份内容。
+	if !agent.Online && p.db.PendingAgentLogRequest(agent.ID) == "" {
+		recent := false
+		if v, err := p.db.GetAgentLog(agent.ID); err == nil && v.FetchedAt != nil {
+			recent = time.Since(*v.FetchedAt) < 2*time.Minute
+		}
+		if !recent {
+			if _, err := p.db.RequestAgentLog(agent.ID); err != nil {
+				log.Println("[panel] 自动请求客户端日志失败:", err)
+			}
+		}
+	}
 	tunnels, _ := p.db.ListTunnelsForAgent(agent.ID)
 	bindPort, _ := strconv.Atoi(p.db.GetSetting("frps_bind_port"))
 	cfg := shared.AgentConfig{
@@ -264,7 +282,7 @@ const minUninstallAgentVersion = "0.5.9"
 // handleDeleteAgent DELETE /api/agents/{id} —— 移除面板上的客户端记录。
 //
 // 真正危险的不是"删除记录"这个动作本身，而是它连带的
-// `UPDATE tunnels SET agent_id=''`：那台机器的 agent 还在跑，下一次心跳会
+// `UPDATE tunnels SET agent_id=”`：那台机器的 agent 还在跑，下一次心跳会
 // 「重新注册」成一条**新 id** 的记录，而它名下的隧道已被解绑成草稿、
 // 再也绑不回新身份 —— 一次点击废掉这台机器的全部公网入口，且不可撤销。
 //
