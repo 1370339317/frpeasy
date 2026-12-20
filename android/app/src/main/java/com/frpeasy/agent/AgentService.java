@@ -93,6 +93,13 @@ public class AgentService extends Service {
             return START_NOT_STICKY;
         }
 
+        // Root 守护已启用时，前台服务不该再起一份 agent：
+        // 两套数据目录 → 两个 agent_id → 面板出现重复客户端、隧道绑定错乱。
+        if (Prefs.rootMode(this)) {
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+
         try {
             startForegroundCompat();
         } catch (Throwable e) {

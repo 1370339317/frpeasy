@@ -109,6 +109,8 @@ final class RootManager {
         }
         String name = p.name.replace("'", "").replace("\n", " ");
         String server = p.server.replace("'", "");
+        String appState = new File(new File(ctx.getFilesDir(), "agent"), "agent.state")
+                .getAbsolutePath();
 
         // run.sh：等默认路由（只用 shell 内建 + read，不用 awk/getprop）+ 守护循环。
         // 开机 late_start 时 Wi-Fi/数据网常常还没起来，agent 首次注册会失败；
@@ -162,6 +164,14 @@ final class RootManager {
                 "chmod 755 $DIR/frpeasy-agent $DIR/frpc\n" +
                 "cp -f '" + runFile.getAbsolutePath() + "' $DIR/run.sh\n" +
                 "chmod 755 $DIR/run.sh\n" +
+                // 身份统一：root 侧第一次启动时沿用 App 侧已有的 agent.state。
+                // 否则两套数据目录会各注册一个 agent_id → 面板里同一台手机两个
+                // 客户端、绑在旧 id 上的隧道全变草稿。
+                "mkdir -p $DIR/data\n" +
+                "if [ ! -f $DIR/data/agent.state ] && [ -f '" + appState + "' ]; then\n" +
+                "  cp -f '" + appState + "' $DIR/data/agent.state\n" +
+                "  echo \"[start] state adopted from app\" >> $DIR/run.log\n" +
+                "fi\n" +
                 "for p in /proc/[0-9]*; do\n" +
                 "  pid=${p#/proc/}\n" +
                 "  [ \"$pid\" = \"$$\" ] && continue\n" +
@@ -228,6 +238,37 @@ final class RootManager {
                 done 2>/dev/null
                 echo "--- end ---"
                 """);
+    }
+
+    /**
+     * 切回普通（前台服务）模式前调用：把 root 侧的身份（agent.state）取回到
+     * App 数据目录，保证换模式后仍是同一个 agent_id（隧道绑定不断）。
+     *
+     * 不直接让 su 写 App 私有目录（可能被 SELinux 挡）：由 su cat 出来、Java 写。
+     */
+    static void adoptRootStateToApp(Context ctx) {
+        String out = execSu("D=" + DIR + "\n" +
+                "if [ -f $D/data/agent.state ]; then echo __BEGIN__; cat $D/data/agent.state; echo; echo __END__; fi\n");
+        int a = out.indexOf("__BEGIN__");
+        int b = out.indexOf("__END__");
+        if (a < 0 || b < 0 || b <= a) {
+            return;
+        }
+        String body = out.substring(a + "__BEGIN__".length(), b).trim();
+        if (body.isEmpty()) {
+            return;
+        }
+        try {
+            File dir = new File(ctx.getFilesDir(), "agent");
+            if (!dir.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                dir.mkdirs();
+            }
+            try (FileOutputStream fo = new FileOutputStream(new File(dir, "agent.state"))) {
+                fo.write(body.getBytes(StandardCharsets.UTF_8));
+            }
+        } catch (Exception ignored) {
+        }
     }
 
     /** 停掉 root 守护（含 run.sh 的守护循环）并删除开机脚本。 */

@@ -20,11 +20,13 @@ public class BootReceiver extends BroadcastReceiver {
             new Thread(() -> RootManager.start(app, cfg), "root-boot").start();
             return;
         }
-        Intent svc = new Intent(ctx, AgentService.class).setAction(AgentService.ACTION_START);
-        if (Build.VERSION.SDK_INT >= 26) {
-            ctx.startForegroundService(svc);
-        } else {
-            ctx.startService(svc);
-        }
+        // 普通模式：先清掉可能残留的 root 守护/service.d（无 su 时立即返回），
+        // 并同步 root 侧 state 到 App，再拉起前台服务 —— 保证只有一个 agent 身份。
+        final android.content.Context app = ctx.getApplicationContext();
+        new Thread(() -> {
+            RootManager.stop();
+            RootManager.adoptRootStateToApp(app);
+            WatchdogReceiver.revive(app);
+        }, "boot-service").start();
     }
 }

@@ -355,13 +355,25 @@ public class MainActivity extends Activity {
             applyRootMode();
             return;
         }
-        Intent svc = new Intent(this, AgentService.class).setAction(AgentService.ACTION_START);
-        if (Build.VERSION.SDK_INT >= 26) {
-            startForegroundService(svc);
-        } else {
-            startService(svc);
-        }
-        toast("已启动，正在连接面板");
+        // 切到普通（前台服务）模式：
+        //  1) 停掉可能残留的 root 守护（否则两个 agent 同时在线）；
+        //  2) 把 root 侧的 agent.state 取回 App 数据目录 → 沿用同一个 agent_id，
+        //     面板不会多出一台客户端、已绑定的隧道继续有效。
+        // 无 su 时这两个调用立刻返回，不影响普通使用。
+        final android.content.Context app = getApplicationContext();
+        new Thread(() -> {
+            RootManager.stop();
+            RootManager.adoptRootStateToApp(app);
+            runOnUiThread(() -> {
+                Intent svc = new Intent(this, AgentService.class).setAction(AgentService.ACTION_START);
+                if (Build.VERSION.SDK_INT >= 26) {
+                    startForegroundService(svc);
+                } else {
+                    startService(svc);
+                }
+                toast("已启动，正在连接面板");
+            });
+        }, "prep-service").start();
     }
 
     /**
