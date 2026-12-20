@@ -83,7 +83,7 @@ final class RootManager {
                   case "$cmd" in
                     $D/frpeasy-agent*) echo ALIVE; exit 0 ;;
                   esac
-                done
+                done 2>/dev/null
                 echo DEAD
                 """);
         return out.contains("ALIVE");
@@ -118,16 +118,9 @@ final class RootManager {
                 "DIR=" + DIR + "\n" +
                 "export FRPEASY_FRPC=$DIR/frpc\n" +
                 "echo \"[run.sh] start\" >> $DIR/run.log\n" +
-                "i=0\n" +
-                "while [ $i -lt 90 ]; do\n" +
-                "  r=0\n" +
-                "  while read -r a b c; do\n" +
-                "    if [ \"$b\" = \"00000000\" ]; then r=1; break; fi\n" +
-                "  done < /proc/net/route 2>/dev/null\n" +
-                "  if [ \"$r\" = \"1\" ]; then break; fi\n" +
-                "  i=$((i+1)); sleep 2\n" +
-                "done\n" +
-                "echo \"[run.sh] net_ready i=$i\" >> $DIR/run.log\n" +
+                // 不再等 /proc/net/route 的默认路由：Android 10+ 的路由在每网络独立表，
+                // 主表可能根本没有 00000000 这一行 → 会把启动卡死 180 秒（实测这台就是）。
+                // 网络没就绪由 agent 自己的注册重试（2s→30s 封顶）兜底，这里直接进循环。
                 "while true; do\n" +
                 "  $DIR/frpeasy-agent -server '" + server + "' -token '" + p.token +
                 "' -data $DIR/data -name '" + name + "' >> $DIR/agent.log 2>&1\n" +
@@ -178,7 +171,7 @@ final class RootManager {
                 "    \"sh $DIR/run.sh\"*) kill $pid 2>/dev/null || true ;;\n" +
                 "    \"/system/bin/sh $DIR/run.sh\"*) kill $pid 2>/dev/null || true ;;\n" +
                 "  esac\n" +
-                "done\n" +
+                "done 2>/dev/null\n" +
                 "sleep 1\n" +
                 "if command -v setsid >/dev/null 2>&1; then\n" +
                 "  (setsid sh $DIR/run.sh >/dev/null 2>&1 </dev/null &)\n" +
@@ -195,7 +188,7 @@ final class RootManager {
                 "    pid=${p#/proc/}\n" +
                 "    cmd=$(tr '\\0' ' ' < $p/cmdline 2>/dev/null) || continue\n" +
                 "    case \"$cmd\" in \"$DIR/frpeasy-agent\"*) PID=$pid; break ;; esac\n" +
-                "  done\n" +
+                "  done 2>/dev/null\n" +
                 "  [ -n \"$PID\" ] || { j=$((j+1)); sleep 1; }\n" +
                 "done\n" +
                 "if [ -z \"$PID\" ]; then echo PID_NOT_FOUND; exit 1; fi\n" +
@@ -232,7 +225,7 @@ final class RootManager {
                     "sh $D/run.sh"*) echo "$pid $c" ;;
                     "/system/bin/sh $D/run.sh"*) echo "$pid $c" ;;
                   esac
-                done
+                done 2>/dev/null
                 echo "--- end ---"
                 """);
     }
@@ -249,7 +242,7 @@ final class RootManager {
                 "    \"sh $D/run.sh\"*) kill $pid 2>/dev/null || true ;;\n" +
                 "    \"/system/bin/sh $D/run.sh\"*) kill $pid 2>/dev/null || true ;;\n" +
                 "  esac\n" +
-                "done\n" +
+                "done 2>/dev/null\n" +
                 "rm -f /data/adb/service.d/frpeasy-agent.sh\n" +
                 "rm -f $D/agent.pid\n" +
                 "echo ROOT_STOP_OK\n";
