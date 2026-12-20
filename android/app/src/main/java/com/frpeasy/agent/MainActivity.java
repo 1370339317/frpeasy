@@ -421,6 +421,21 @@ public class MainActivity extends Activity {
     }
 
     private void stopAgent() {
+        // Root 模式下正在跑的是 su 守护（不是 App 的前台服务）：
+        // 只发 ACTION_STOP 停 AgentService 根本停不掉它 —— 以前按「停止」没反应。
+        if (Prefs.rootMode(this) || cbRoot.isChecked()) {
+            new Thread(() -> {
+                String out = RootManager.stop();
+                Prefs.setRootMode(MainActivity.this, false);
+                runOnUiThread(() -> {
+                    cbRoot.setChecked(false);
+                    rootAlive = 0;
+                    appendLog(out);
+                    toast("已停止 Root 守护（开机自启也已移除）");
+                });
+            }, "root-stop").start();
+            return;
+        }
         Intent svc = new Intent(this, AgentService.class).setAction(AgentService.ACTION_STOP);
         startService(svc);
         toast("已停止");
