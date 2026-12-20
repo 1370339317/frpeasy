@@ -129,6 +129,21 @@ final class RootManager {
                 "#!/system/bin/sh\n" +
                 "DIR=" + DIR + "\n" +
                 "export FRPEASY_FRPC=$DIR/frpc\n" +
+                // 单实例锁：service.d 与 App 的 BootReceiver 会在开机时各拉起一次 run.sh，
+                // 两个守护循环会各起一个 agent、互相抢 frpc。用原子 mkdir 做锁，
+                // 后来的那个直接退出（锁持有者死了则清掉重来）。
+                "LOCK=$DIR/run.lock\n" +
+                "if ! mkdir $LOCK 2>/dev/null; then\n" +
+                "  old=$(cat $LOCK/pid 2>/dev/null)\n" +
+                "  if [ -n \"$old\" ] && [ -d /proc/$old ]; then\n" +
+                "    echo \"[run.sh] already running pid=$old, exit\" >> $DIR/run.log\n" +
+                "    exit 0\n" +
+                "  fi\n" +
+                "  rm -rf $LOCK\n" +
+                "  mkdir $LOCK 2>/dev/null || exit 0\n" +
+                "fi\n" +
+                "echo $$ > $LOCK/pid\n" +
+                "trap 'rm -rf $LOCK' EXIT\n" +
                 "echo \"[run.sh] start\" >> $DIR/run.log\n" +
                 // 不再等 /proc/net/route 的默认路由：Android 10+ 的路由在每网络独立表，
                 // 主表可能根本没有 00000000 这一行 → 会把启动卡死 180 秒（实测这台就是）。
@@ -193,6 +208,7 @@ final class RootManager {
                 "  esac\n" +
                 "done 2>/dev/null\n" +
                 "sleep 1\n" +
+                "rm -rf $DIR/run.lock\n" +
                 "if command -v setsid >/dev/null 2>&1; then\n" +
                 "  (setsid sh $DIR/run.sh >/dev/null 2>&1 </dev/null &)\n" +
                 "else\n" +
@@ -302,6 +318,7 @@ final class RootManager {
                 "done 2>/dev/null\n" +
                 "rm -f /data/adb/service.d/frpeasy-agent.sh\n" +
                 "rm -f $D/agent.pid\n" +
+                "rm -rf $D/run.lock\n" +
                 "echo ROOT_STOP_OK\n";
         return execSu(script);
     }

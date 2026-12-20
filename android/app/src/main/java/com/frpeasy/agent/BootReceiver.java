@@ -24,11 +24,21 @@ public class BootReceiver extends BroadcastReceiver {
             return;
         }
         if (Prefs.rootMode(ctx)) {
+            // 区分两种广播：
+            //  · MY_PACKAGE_REPLACED（覆盖安装新 APK）：必须强制重来一次，
+            //    让 RootManager 把 /data/local/tmp 下的二进制换成新包里的版本；
+            //  · BOOT_COMPLETED：service.d 已经在（或马上会）拉起 run.sh，
+            //    这里只在「确实没在跑」时才启动，绝不无条件先杀再拉 ——
+            //    否则每次开机都会把刚起的 agent 打断一次。
+            final boolean force = intent != null
+                    && Intent.ACTION_MY_PACKAGE_REPLACED.equals(intent.getAction());
             final PendingResult pr = goAsync();
             final Context app = ctx.getApplicationContext();
             new Thread(() -> {
                 try {
-                    RootManager.start(app, p);
+                    if (force || !RootManager.isRunning()) {
+                        RootManager.start(app, p);
+                    }
                 } finally {
                     pr.finish();
                 }
