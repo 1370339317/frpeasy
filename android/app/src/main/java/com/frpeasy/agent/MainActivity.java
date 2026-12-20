@@ -45,6 +45,10 @@ public class MainActivity extends Activity {
     // 日志每秒刷新会把 TextView 的选区清掉，导致"选不中、复制不了"。
     // 暂停刷新 + 一键复制，两条路都能拿到文本。
     private boolean logPaused;
+    // Root 守护的后台探活（isRunning 走 su，放线程里，10 秒一次）
+    private volatile int rootAlive = -1; // -1 未知 / 0 未运行 / 1 运行中
+    private volatile boolean rootProbeBusy;
+    private int pumpTick;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -252,6 +256,7 @@ public class MainActivity extends Activity {
             askedNotifOnce = false;
             requestMissingPermissions(true);
         }));
+        row2.addView(button("Root 日志", v -> dumpRootLog()));
         row2.addView(button("应用设置", v -> openAppSettings()));
         root.addView(row2);
 
@@ -493,6 +498,14 @@ public class MainActivity extends Activity {
                     sb.append(l).append('\n');
                 }
                 tvLog.setText(sb.toString());
+                pumpTick++;
+                if (Prefs.rootMode(MainActivity.this) && pumpTick % 10 == 0 && !rootProbeBusy) {
+                    rootProbeBusy = true;
+                    new Thread(() -> {
+                        rootAlive = RootManager.isRunning() ? 1 : 0;
+                        rootProbeBusy = false;
+                    }, "root-probe").start();
+                }
                 tvStatus.setText(buildStatusLine());
                 logScroll.post(() -> logScroll.fullScroll(View.FOCUS_DOWN));
                 h.postDelayed(this, 1000);
@@ -502,12 +515,19 @@ public class MainActivity extends Activity {
 
     private String buildStatusLine() {
         StringBuilder b = new StringBuilder();
-        b.append(AgentService.isRunning() ? "agent：运行中" : "agent：未运行");
-        if (AgentService.isForegroundOk()) {
-            b.append(" · 前台服务：已进入前台");
+        boolean root = Prefs.rootMode(this);
+        if (root) {
+            // Root 模式下 App 自己的前台服务本来就不跑，"agent：未运行"只会误导
+            b.append("Root 守护进程：")
+                    .append(rootAlive == 1 ? "运行中" : rootAlive == 0 ? "未运行（看「Root 日志」）" : "检测中…");
         } else {
-            String e = AgentService.foregroundError();
-            b.append(" · 前台服务：").append(e.isEmpty() ? "未启动" : "失败(" + e + ")");
+            b.append(AgentService.isRunning() ? "agent：运行中" : "agent：未运行");
+            if (AgentService.isForegroundOk()) {
+                b.append(" · 前台服务：已进入前台");
+            } else {
+                String e = AgentService.foregroundError();
+                b.append(" · 前台服务：").append(e.isEmpty() ? "未启动" : "失败(" + e + ")");
+            }
         }
         try {
             boolean notif = Build.VERSION.SDK_INT < 33
@@ -522,10 +542,18 @@ public class MainActivity extends Activity {
             b.append(" · 省电白名单：").append(bat ? "已加入" : "未加入");
         } catch (Throwable ignored) {
         }
-        if (Prefs.rootMode(MainActivity.this)) {
-            b.append(" · Root 守护：开");
-        }
         return b.toString();
+    }
+
+    /** 把 root 侧 run.log / agent.log / 进程列表抓回来贴进日志区（不用 adb 也能看）。 */
+    private void dumpRootLog() {
+        new Thread(() -> {
+            String out = RootManager.tailLog();
+            runOnUiThread(() -> {
+                appendLog(out);
+                toast("已抓取 Root 日志，见上方日志区");
+            });
+        }, "root-log").start();
     }
 
     private void toast(String s) {

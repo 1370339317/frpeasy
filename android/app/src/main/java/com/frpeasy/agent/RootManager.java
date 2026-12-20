@@ -31,8 +31,12 @@ import java.nio.charset.StandardCharsets;
  * 2026-12-20 踩过的坑（2）：run.sh 的等网络循环里用了 `awk` 与 `getprop`——
  * 部分设备/上下文没有 awk，命令替换得到空串 → 条件永远不成立 → 白等 240 秒，
  * 表现为"点开始/重启后几分钟内面板根本看不到这台机器"。现在只用 shell 内建 +
- * cat/tr/read，不依赖 awk / getprop；启动用 nohup（不再用 setsid，避免某些
- * toybox 版本 setsid 失败后直接退出）。
+ * cat/tr/read，不依赖 awk / getprop。
+ *
+ * 2026-12-20 踩过的坑（3）：0.8.0 把启动从 setsid 换成 nohup 后，守护再也没起来
+ * （这台设备上 nohup 不生效），而脚本仍打印 ROOT_START_OK 骗过了调用方 → 界面
+ * 显示"Root 守护：开"但完全没有进程。现在：setsid 优先，找不到才退回普通后台；
+ * 找不到 agent pid 就 exit 1，不再谎报成功。
  *
  * 代价：需要用户在 Magisk 里授权 su；卸载 App 不会自动清掉 root 侧的文件。
  */
@@ -134,7 +138,15 @@ final class RootManager {
 
         String bootSh =
                 "#!/system/bin/sh\n" +
-                "(nohup sh " + DIR + "/run.sh >/dev/null 2>&1 </dev/null &)\n" +
+                "\n" +
+                "(\n" +
+                "  sleep 10\n" +
+                "  if command -v setsid >/dev/null 2>&1; then\n" +
+                "    setsid sh " + DIR + "/run.sh >/dev/null 2>&1 </dev/null\n" +
+                "  else\n" +
+                "    sh " + DIR + "/run.sh >/dev/null 2>&1 </dev/null\n" +
+                "  fi\n" +
+                ") &\n" +
                 "exit 0\n";
 
         File runFile;
@@ -168,7 +180,11 @@ final class RootManager {
                 "  esac\n" +
                 "done\n" +
                 "sleep 1\n" +
-                "(nohup sh $DIR/run.sh >/dev/null 2>&1 </dev/null &)\n" +
+                "if command -v setsid >/dev/null 2>&1; then\n" +
+                "  (setsid sh $DIR/run.sh >/dev/null 2>&1 </dev/null &)\n" +
+                "else\n" +
+                "  (sh $DIR/run.sh >/dev/null 2>&1 </dev/null &)\n" +
+                "fi\n" +
                 "echo \"[start] launched\" >> $DIR/run.log\n" +
                 "sleep 2\n" +
                 // 找真实 pid（走 /proc cmdline 前缀，不能用 ps|grep —— 会抓到 su 自己）
@@ -182,7 +198,9 @@ final class RootManager {
                 "  done\n" +
                 "  [ -n \"$PID\" ] || { j=$((j+1)); sleep 1; }\n" +
                 "done\n" +
-                "if [ -n \"$PID\" ]; then echo $PID > $DIR/agent.pid; echo PID=$PID; else echo PID_NOT_FOUND; fi\n" +
+                "if [ -z \"$PID\" ]; then echo PID_NOT_FOUND; exit 1; fi\n" +
+                "echo $PID > $DIR/agent.pid\n" +
+                "echo PID=$PID\n" +
                 // 开机自启：Magisk / KernelSU / APatch 都有 service.d，在 late_start 执行
                 "if [ -d /data/adb/service.d ]; then\n" +
                 "  cp -f '" + bootFile.getAbsolutePath() + "' /data/adb/service.d/frpeasy-agent.sh\n" +
@@ -195,6 +213,28 @@ final class RootManager {
                 "echo ROOT_START_OK\n";
 
         return execSu(script);
+    }
+
+    /** 抓 root 侧日志与进程（「Root 日志」按钮用，不用 adb 也能看）。 */
+    static String tailLog() {
+        return execSu("""
+                D=/data/local/tmp/frpeasy-root
+                echo "--- run.log ---"
+                tail -n 25 $D/run.log 2>/dev/null
+                echo "--- agent.log ---"
+                tail -n 30 $D/agent.log 2>/dev/null
+                echo "--- proc ---"
+                for p in /proc/[0-9]*; do
+                  pid=${p#/proc/}
+                  c=$(tr '\\0' ' ' < $p/cmdline 2>/dev/null) || continue
+                  case "$c" in
+                    "$D/frpeasy-agent"*) echo "$pid $c" ;;
+                    "sh $D/run.sh"*) echo "$pid $c" ;;
+                    "/system/bin/sh $D/run.sh"*) echo "$pid $c" ;;
+                  esac
+                done
+                echo "--- end ---"
+                """);
     }
 
     /** 停掉 root 守护（含 run.sh 的守护循环）并删除开机脚本。 */
