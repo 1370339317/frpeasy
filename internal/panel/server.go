@@ -165,6 +165,11 @@ func (p *Panel) Run(listen string) error {
 	mux.HandleFunc("GET /api/ui/build", p.uiBuildHandler)
 
 	// Agent 接口（无需管理员登录）
+	// 客户端在认领已有 Android 身份前探测；旧面板返回 404，避免旧注册接口创建僵尸记录。
+	mux.HandleFunc("GET /api/agent/device-identity-capability", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusNoContent)
+	})
 	mux.HandleFunc("POST /api/agent/register", p.agentRegisterHandler)
 	mux.HandleFunc("GET /api/agent/config", p.agentConfigHandler)
 	mux.HandleFunc("POST /api/agent/heartbeat", p.agentHeartbeatHandler)

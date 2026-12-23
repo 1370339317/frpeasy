@@ -7,6 +7,9 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
+import org.json.JSONObject;
 
 /**
  * Root 模式（su）：把 agent 脱离 App 进程托管给 root 守护。
@@ -119,8 +122,44 @@ final class RootManager {
         }
         String name = p.name.replace("'", "").replace("\n", " ");
         String server = p.server.replace("'", "");
+        String token = p.token.replace("'", "");
         String appState = new File(new File(ctx.getFilesDir(), "agent"), "agent.state")
                 .getAbsolutePath();
+        // 卸载/清数据后 root 目录可保留旧身份和 device_id；优先恢复它们，
+        // 不能先生成新 UUID 把面板已绑定的设备 ID 覆盖掉。
+        String savedID = execSu("if [ -s " + DIR + "/device_id ]; then cat " + DIR + "/device_id; fi");
+        if (!savedID.contains("exit=0")) return "DEVICE_ID_READ_FAILED";
+        String previousID = savedID.replaceAll("(?s)exit=\\d+\\s*$", "").trim();
+        final String deviceId;
+        try {
+            if (previousID.matches("(?i)[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")) {
+                Prefs.restoreDeviceId(ctx, previousID);
+            }
+            deviceId = Prefs.deviceId(ctx);
+        } catch (Exception e) {
+            return "DEVICE_ID_ERROR: " + e.getMessage();
+        }
+        // Always inspect both canonical states before modifying a running root installation.
+        String rootStateOutput = execSu("if [ -f " + DIR + "/data/agent.state ]; then echo __BEGIN__; cat "
+                + DIR + "/data/agent.state; echo; echo __END__; fi");
+        if (!rootStateOutput.contains("exit=0")) return "ROOT_STATE_READ_FAILED: " + rootStateOutput;
+        String rootState = extractState(rootStateOutput);
+        File localState = new File(appState);
+        try {
+            if (rootState != null) {
+                JSONObject rootIdentity = identity(rootState);
+                if (localState.exists()) {
+                    JSONObject appIdentity = identity(new String(Files.readAllBytes(localState.toPath()), StandardCharsets.UTF_8));
+                    if (!sameIdentity(rootIdentity, appIdentity)) return "STATE_CONFLICT: root identity retained";
+                } else if (!writeState(ctx, rootState)) {
+                    return "STATE_RECOVERY_FAILED";
+                }
+            } else if (localState.exists()) {
+                identity(new String(Files.readAllBytes(localState.toPath()), StandardCharsets.UTF_8));
+            }
+        } catch (Exception e) {
+            return "STATE_INVALID: " + e.getMessage();
+        }
 
         // run.sh：等默认路由（只用 shell 内建 + read，不用 awk/getprop）+ 守护循环。
         // 开机 late_start 时 Wi-Fi/数据网常常还没起来，agent 首次注册会失败；
@@ -129,27 +168,29 @@ final class RootManager {
                 "#!/system/bin/sh\n" +
                 "DIR=" + DIR + "\n" +
                 "export FRPEASY_FRPC=$DIR/frpc\n" +
+                "export FRPEASY_ANDROID_APK=1\n" +
+                "[ -s $DIR/device_id ] || { echo DEVICE_ID_MISSING >> $DIR/run.log; exit 1; }\n" +
+                "export FRPEASY_DEVICE_ID=$(cat $DIR/device_id)\n" +
                 // 单实例锁：service.d 与 App 的 BootReceiver 会在开机时各拉起一次 run.sh，
                 // 两个守护循环会各起一个 agent、互相抢 frpc。用原子 mkdir 做锁，
                 // 后来的那个直接退出（锁持有者死了则清掉重来）。
                 "LOCK=$DIR/run.lock\n" +
                 "if ! mkdir $LOCK 2>/dev/null; then\n" +
                 "  old=$(cat $LOCK/pid 2>/dev/null)\n" +
-                "  if [ -n \"$old\" ] && [ -d /proc/$old ]; then\n" +
-                "    echo \"[run.sh] already running pid=$old, exit\" >> $DIR/run.log\n" +
-                "    exit 0\n" +
-                "  fi\n" +
-                "  rm -rf $LOCK\n" +
-                "  mkdir $LOCK 2>/dev/null || exit 0\n" +
+                "  if [ -z \"$old\" ]; then sleep 1; old=$(cat $LOCK/pid 2>/dev/null); fi\n" +
+                "  case \"$old\" in *[!0-9]*|'') exit 0 ;; esac\n" +
+                "  if [ -d /proc/$old ]; then exit 0; fi\n" +
+                // Remove stale lock only when its owner has definitely disappeared.
+                "  rm -rf $LOCK; mkdir $LOCK 2>/dev/null || exit 0\n" +
                 "fi\n" +
                 "echo $$ > $LOCK/pid\n" +
-                "trap 'rm -rf $LOCK' EXIT\n" +
+                "trap 'old=$(cat $LOCK/pid 2>/dev/null); [ \"$old\" = \"$$\" ] && rm -rf $LOCK' EXIT\n" +
                 "echo \"[run.sh] start\" >> $DIR/run.log\n" +
                 // 不再等 /proc/net/route 的默认路由：Android 10+ 的路由在每网络独立表，
                 // 主表可能根本没有 00000000 这一行 → 会把启动卡死 180 秒（实测这台就是）。
                 // 网络没就绪由 agent 自己的注册重试（2s→30s 封顶）兜底，这里直接进循环。
                 "while true; do\n" +
-                "  $DIR/frpeasy-agent -server '" + server + "' -token '" + p.token +
+                "  $DIR/frpeasy-agent -server '" + server + "' -token '" + token +
                 "' -data $DIR/data -name '" + name + "' >> $DIR/agent.log 2>&1\n" +
                 "  code=$?\n" +
                 "  echo \"[run.sh] agent exited code=$code, restart in 5s\" >> $DIR/run.log\n" +
@@ -183,18 +224,26 @@ final class RootManager {
         String script =
                 "set -e\n" +
                 "DIR=" + DIR + "\n" +
-                "mkdir -p $DIR && chmod 700 $DIR\n" +
-                "cp -f '" + agent + "' $DIR/frpeasy-agent\n" +
-                "cp -f '" + frpc + "' $DIR/frpc\n" +
-                "chmod 755 $DIR/frpeasy-agent $DIR/frpc\n" +
+                "mkdir -p $DIR/data && chmod 700 $DIR\n" +
+                "printf '%s\\n' '" + deviceId + "' > $DIR/device_id.tmp\n" +
+                "mv -f $DIR/device_id.tmp $DIR/device_id\n" +
+                // Never truncate an executing ELF: stage then atomically rename into place.
+                "cp -f '" + agent + "' $DIR/frpeasy-agent.new\n" +
+                "cp -f '" + frpc + "' $DIR/frpc.new\n" +
+                "chmod 755 $DIR/frpeasy-agent.new $DIR/frpc.new\n" +
+                "mv -f $DIR/frpeasy-agent.new $DIR/frpeasy-agent\n" +
+                "mv -f $DIR/frpc.new $DIR/frpc\n" +
                 "cp -f '" + runFile.getAbsolutePath() + "' $DIR/run.sh\n" +
                 "chmod 755 $DIR/run.sh\n" +
                 // 身份统一：root 侧第一次启动时沿用 App 侧已有的 agent.state。
                 // 否则两套数据目录会各注册一个 agent_id → 面板里同一台手机两个
                 // 客户端、绑在旧 id 上的隧道全变草稿。
                 "mkdir -p $DIR/data\n" +
+                // 若两处已有不同身份则拒绝启动，避免旧 root 身份与普通模式并行注册。
+                // 无 root 身份时才从 App 复制；由用户明确切换模式时处理身份冲突。
                 "if [ ! -f $DIR/data/agent.state ] && [ -f '" + appState + "' ]; then\n" +
-                "  cp -f '" + appState + "' $DIR/data/agent.state\n" +
+                "  cp -f '" + appState + "' $DIR/data/agent.state.tmp\n" +
+                "  mv -f $DIR/data/agent.state.tmp $DIR/data/agent.state\n" +
                 "  echo \"[start] state adopted from app\" >> $DIR/run.log\n" +
                 "fi\n" +
                 "for p in /proc/[0-9]*; do\n" +
@@ -208,7 +257,7 @@ final class RootManager {
                 "  esac\n" +
                 "done 2>/dev/null\n" +
                 "sleep 1\n" +
-                "rm -rf $DIR/run.lock\n" +
+                "old=$(cat $DIR/run.lock/pid 2>/dev/null); if [ -z \"$old\" ] || [ ! -d /proc/$old ]; then rm -rf $DIR/run.lock; fi\n" +
                 "if command -v setsid >/dev/null 2>&1; then\n" +
                 "  (setsid sh $DIR/run.sh >/dev/null 2>&1 </dev/null &)\n" +
                 "else\n" +
@@ -272,28 +321,62 @@ final class RootManager {
      *
      * 不直接让 su 写 App 私有目录（可能被 SELinux 挡）：由 su cat 出来、Java 写。
      */
-    static void adoptRootStateToApp(Context ctx) {
+    static boolean adoptRootStateToApp(Context ctx) {
         String out = execSu("D=" + DIR + "\n" +
                 "if [ -f $D/data/agent.state ]; then echo __BEGIN__; cat $D/data/agent.state; echo; echo __END__; fi\n");
-        int a = out.indexOf("__BEGIN__");
-        int b = out.indexOf("__END__");
-        if (a < 0 || b < 0 || b <= a) {
-            return;
+        if (!out.contains("exit=0")) return false;
+        String body = extractState(out);
+        try {
+            if (body == null) {
+                File local = new File(new File(ctx.getFilesDir(), "agent"), "agent.state");
+                if (!local.isFile()) return true; // neither side has registered yet
+                identity(new String(Files.readAllBytes(local.toPath()), StandardCharsets.UTF_8));
+                return true;
+            }
+            identity(body);
+            return writeState(ctx, body);
+        } catch (Exception e) {
+            return false;
         }
-        String body = out.substring(a + "__BEGIN__".length(), b).trim();
-        if (body.isEmpty()) {
-            return;
+    }
+
+    private static String extractState(String output) {
+        int a = output.indexOf("__BEGIN__");
+        int b = output.indexOf("__END__", a + 9);
+        if (a < 0 || b < 0 || !output.contains("exit=0")) return null;
+        String body = output.substring(a + 9, b).trim();
+        return body.isEmpty() ? null : body;
+    }
+
+    private static JSONObject identity(String raw) throws Exception {
+        JSONObject state = new JSONObject(raw);
+        if (state.optString("agent_id").isEmpty() || state.optString("agent_token").isEmpty()) {
+            throw new IllegalArgumentException("agent_id/agent_token missing");
         }
+        return state;
+    }
+
+    private static boolean sameIdentity(JSONObject a, JSONObject b) {
+        return a.optString("agent_id").equals(b.optString("agent_id"))
+                && a.optString("agent_token").equals(b.optString("agent_token"));
+    }
+
+    private static boolean writeState(Context ctx, String body) {
         try {
             File dir = new File(ctx.getFilesDir(), "agent");
-            if (!dir.exists()) {
-                //noinspection ResultOfMethodCallIgnored
-                dir.mkdirs();
+            if (!dir.exists() && !dir.mkdirs()) return false;
+            File target = new File(dir, "agent.state");
+            File temp = new File(dir, "agent.state.tmp");
+            Files.write(temp.toPath(), body.getBytes(StandardCharsets.UTF_8));
+            try {
+                Files.move(temp.toPath(), target.toPath(),
+                        StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } finally {
+                Files.deleteIfExists(temp.toPath());
             }
-            try (FileOutputStream fo = new FileOutputStream(new File(dir, "agent.state"))) {
-                fo.write(body.getBytes(StandardCharsets.UTF_8));
-            }
-        } catch (Exception ignored) {
+            return true;
+        } catch (Exception e) {
+            return false;
         }
     }
 
@@ -319,6 +402,11 @@ final class RootManager {
                 "rm -f /data/adb/service.d/frpeasy-agent.sh\n" +
                 "rm -f $D/agent.pid\n" +
                 "rm -rf $D/run.lock\n" +
+                "sleep 1\n" +
+                "for p in /proc/[0-9]*; do\n" +
+                "  cmd=$(tr '\\0' ' ' < $p/cmdline 2>/dev/null) || continue\n" +
+                "  case \"$cmd\" in \"$D/frpeasy-agent\"*|\"sh $D/run.sh\"*|\"/system/bin/sh $D/run.sh\"*) echo ROOT_STOP_BUSY; exit 1 ;; esac\n" +
+                "done 2>/dev/null\n" +
                 "echo ROOT_STOP_OK\n";
         return execSu(script);
     }

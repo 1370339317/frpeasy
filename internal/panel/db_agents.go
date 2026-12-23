@@ -1,14 +1,90 @@
 package panel
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"time"
 
 	"frpeasy/internal/shared"
 )
 
 // --- Agents ---
+
+var errDeviceClaimConflict = errors.New("设备 ID 已被其他客户端绑定")
+var errDeviceClaimCredentials = errors.New("旧客户端凭据无效")
+
+// RegisterAndroidAgent 在一个 SQLite 写事务内完成设备查找、旧身份认领和创建。
+// 先获取写锁使同一设备的并发请求串行；既有 token 永不轮换。
+func (db *DB) RegisterAndroidAgent(req shared.RegisterRequest) (*shared.Agent, error) {
+	conn, err := db.Conn(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	ctx := context.Background()
+	if _, err = conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return nil, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(ctx, "ROLLBACK")
+		}
+	}()
+	var id, token string
+	err = conn.QueryRowContext(ctx, "SELECT id, agent_token FROM agents WHERE device_id=?", req.DeviceID).Scan(&id, &token)
+	if err != nil && err != sql.ErrNoRows {
+		return nil, err
+	}
+	if err == sql.ErrNoRows {
+		if req.AgentID != "" || req.AgentToken != "" {
+			if req.AgentID == "" || req.AgentToken == "" {
+				return nil, errDeviceClaimCredentials
+			}
+			var bound string
+			err = conn.QueryRowContext(ctx, "SELECT agent_token, device_id FROM agents WHERE id=?", req.AgentID).Scan(&token, &bound)
+			if err == sql.ErrNoRows {
+				return nil, errDeviceClaimCredentials
+			}
+			if err != nil {
+				return nil, err
+			}
+			if token == "" || token != req.AgentToken {
+				return nil, errDeviceClaimCredentials
+			}
+			if bound != "" && bound != req.DeviceID {
+				return nil, errDeviceClaimConflict
+			}
+			id = req.AgentID
+			if _, err = conn.ExecContext(ctx, "UPDATE agents SET device_id=? WHERE id=?", req.DeviceID, id); err != nil {
+				return nil, err
+			}
+		} else {
+			id, token = shared.NewToken(16), shared.NewToken(32)
+			ips, _ := json.Marshal(req.IPs)
+			_, err = conn.ExecContext(ctx, `INSERT INTO agents(id,name,os,arch,install_token,agent_token,online,last_seen,created_at,services,ips,frp_version,agent_version,device_id)
+				VALUES(?,?,?,?,?,?,1,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,'',?,?,?,?)`, id, req.Name, req.Os, req.Arch, req.InstallToken, token, string(ips), req.FRPVersion, req.AgentVersion, req.DeviceID)
+			if err != nil {
+				return nil, err
+			}
+		}
+	} else if req.AgentID != "" && (req.AgentID != id || req.AgentToken != token) {
+		return nil, errDeviceClaimConflict
+	}
+	ips, _ := json.Marshal(req.IPs)
+	_, err = conn.ExecContext(ctx, `UPDATE agents SET name=?,os=?,arch=?,ips=?,frp_version=?,agent_version=?,online=1,last_seen=CURRENT_TIMESTAMP WHERE id=?`, req.Name, req.Os, req.Arch, string(ips), req.FRPVersion, req.AgentVersion, id)
+	if err != nil {
+		return nil, err
+	}
+	if _, err = conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return nil, fmt.Errorf("commit android registration: %w", err)
+	}
+	committed = true
+	return &shared.Agent{ID: id, AgentToken: token}, nil
+}
 
 // 注：这里曾有一个 GetAgentByInstallToken（按 install_token 查已注册客户端），
 // 已删除。注册流程现在做两件事：
@@ -29,7 +105,7 @@ func (db *DB) FindAgentToReuse(name, osName, arch string, ips []string) (*shared
 	if len(ips) == 0 {
 		return nil, false
 	}
-	rows, err := db.Query("SELECT id, ips FROM agents WHERE name=? AND os=? AND arch=? ORDER BY COALESCE(last_seen,created_at) DESC", name, osName, arch)
+	rows, err := db.Query("SELECT id, ips FROM agents WHERE name=? AND os=? AND arch=? AND device_id='' ORDER BY COALESCE(last_seen,created_at) DESC", name, osName, arch)
 	if err != nil {
 		return nil, false
 	}

@@ -94,3 +94,10 @@ Thumbs.db
 
 # 本地预览截图/脚本（不参与构建，不入库）
 /.preview/
+
+# Android 本地构建缓存、设备备份及已打包原生二进制；发布资产由 CI 生成。
+/android/.gradle/
+/android/app/build/
+/android/backup-*/
+/android/app/src/main/jniLibs/**/*.so
+/android/tests/__pycache__/

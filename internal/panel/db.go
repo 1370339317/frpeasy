@@ -135,6 +135,13 @@ func (db *DB) migrate() error {
 	// 面板上那条记录不是它自己变出来的，而是那台机器临死前报备的 ——
 	// 不区分的话，用户会怀疑「我没点过卸载，它怎么自己没了」。
 	_, _ = db.Exec(`ALTER TABLE agents ADD COLUMN uninstall_by_local INTEGER NOT NULL DEFAULT 0`)
+	// 空值表示旧客户端/尚未认领；部分唯一索引只限制实际 Android 设备。
+	if _, err := db.Exec(`ALTER TABLE agents ADD COLUMN device_id TEXT NOT NULL DEFAULT ''`); err != nil && !strings.Contains(strings.ToLower(err.Error()), "duplicate column name") {
+		return fmt.Errorf("migrate device_id: %w", err)
+	}
+	if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS agents_android_device_id_unique ON agents(device_id) WHERE device_id <> ''`); err != nil {
+		return fmt.Errorf("migrate device index: %w", err)
+	}
 	return nil
 }
 

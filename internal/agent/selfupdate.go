@@ -104,11 +104,25 @@ func underSystemdWith(goos, invocationID string) bool {
 	return invocationID != ""
 }
 
+// androidAPKManagedWith 只识别 APK 托管入口显式设置的标记；Android 的
+// Go 构建目标同样是 linux，不能按 GOOS 禁用 Termux 或普通 Linux 自更新。
+func androidAPKManagedWith(goos, marker string) bool {
+	return goos == "linux" && marker == "1"
+}
+
 // maybeSelfUpdate 收到面板下发的更新指令后执行升级。返回 true 表示
 // 已经开始交接流程、调用方应该立刻退出主循环。
 //
 // 这是同步阻塞的（下载最多十几 MB），所以只在真要升级时才会走到。
 func (c *Client) maybeSelfUpdate(up *shared.AgentUpdate) bool {
+	return c.maybeSelfUpdateWith(up, runtime.GOOS, os.Getenv("FRPEASY_ANDROID_APK"))
+}
+
+// maybeSelfUpdateWith 将平台和启动标记显式传入，便于跨平台验证早退不触碰磁盘或网络。
+func (c *Client) maybeSelfUpdateWith(up *shared.AgentUpdate, goos, marker string) bool {
+	if androidAPKManagedWith(goos, marker) {
+		return false
+	}
 	if up == nil || (up.URL == "" && up.URLGit == "") {
 		return false
 	}

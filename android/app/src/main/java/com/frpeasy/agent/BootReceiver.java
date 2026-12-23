@@ -19,19 +19,32 @@ import android.os.Build;
 public class BootReceiver extends BroadcastReceiver {
     @Override
     public void onReceive(Context ctx, Intent intent) {
-        Prefs p = Prefs.load(ctx);
-        if (!p.autoStart || p.server.isEmpty() || p.token.isEmpty()) {
+        final String action = intent == null ? null : intent.getAction();
+        final boolean packageReplaced = Intent.ACTION_MY_PACKAGE_REPLACED.equals(action);
+        final boolean bootCompleted = Intent.ACTION_BOOT_COMPLETED.equals(action);
+        if (!packageReplaced && !bootCompleted) {
             return;
         }
-        if (Prefs.rootMode(ctx)) {
+
+        Prefs p = Prefs.load(ctx);
+        if (p.server.isEmpty() || p.token.isEmpty()) {
+            return;
+        }
+        final boolean rootMode = Prefs.rootMode(ctx);
+        // 升级仅刷新已启用的 Root 守护；用户点「停止」会清除 root_mode，
+        // 不能因为 auto_start 尚为 true 就在升级广播中启动普通服务。
+        // 开机广播仍严格遵守 auto_start，保持普通模式原有自启行为。
+        if (packageReplaced ? !rootMode : !p.autoStart) {
+            return;
+        }
+        if (rootMode) {
             // 区分两种广播：
             //  · MY_PACKAGE_REPLACED（覆盖安装新 APK）：必须强制重来一次，
             //    让 RootManager 把 /data/local/tmp 下的二进制换成新包里的版本；
             //  · BOOT_COMPLETED：service.d 已经在（或马上会）拉起 run.sh，
             //    这里只在「确实没在跑」时才启动，绝不无条件先杀再拉 ——
             //    否则每次开机都会把刚起的 agent 打断一次。
-            final boolean force = intent != null
-                    && Intent.ACTION_MY_PACKAGE_REPLACED.equals(intent.getAction());
+            final boolean force = packageReplaced;
             final PendingResult pr = goAsync();
             final Context app = ctx.getApplicationContext();
             new Thread(() -> {
@@ -54,8 +67,11 @@ public class BootReceiver extends BroadcastReceiver {
             final Context app = ctx.getApplicationContext();
             new Thread(() -> {
                 try {
-                    RootManager.stop();
-                    RootManager.adoptRootStateToApp(app);
+                    String stopped = RootManager.stop();
+                    if (!stopped.contains("ROOT_STOP_OK") || !RootManager.adoptRootStateToApp(app)) {
+                        AgentService.appendLog("[boot] Root 身份迁移失败，未启动普通模式");
+                        return;
+                    }
                     WatchdogReceiver.schedule(app);
                     startService(ctx, app);
                 } finally {

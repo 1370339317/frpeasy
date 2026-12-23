@@ -41,6 +41,28 @@ public class AgentService extends Service {
 
     private Process proc;
     private volatile boolean stopping;
+    private static volatile boolean switchingToRoot;
+
+    /** 阻止看门狗/退出重启，并等待旧 App agent 真正退出及写完 state。 */
+    static boolean stopForRoot(Context context) {
+        switchingToRoot = true;
+        WatchdogReceiver.cancel(context);
+        try {
+            context.startService(new Intent(context, AgentService.class).setAction(ACTION_STOP));
+        } catch (Exception e) {
+            if (isRunning()) return false;
+        }
+        long deadline = android.os.SystemClock.elapsedRealtime() + 10000;
+        while (isRunning() && android.os.SystemClock.elapsedRealtime() < deadline) {
+            try { Thread.sleep(100); } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+        return !isRunning();
+    }
+
+    static void endRootTransition() { switchingToRoot = false; }
     private static volatile boolean foregroundOk;
     private static volatile String foregroundError = "";
 
@@ -95,7 +117,7 @@ public class AgentService extends Service {
 
         // Root 守护已启用时，前台服务不该再起一份 agent：
         // 两套数据目录 → 两个 agent_id → 面板出现重复客户端、隧道绑定错乱。
-        if (Prefs.rootMode(this)) {
+        if (switchingToRoot || Prefs.rootMode(this)) {
             stopSelf();
             return START_NOT_STICKY;
         }
@@ -201,6 +223,8 @@ public class AgentService extends Service {
                     "-token", p.token,
                     "-data", data.getAbsolutePath(),
                     "-name", p.name);
+            pb.environment().put("FRPEASY_ANDROID_APK", "1");
+            pb.environment().put("FRPEASY_DEVICE_ID", Prefs.deviceId(this));
             // frpc 同样是二进制：Android 禁止从应用数据目录 exec，所以它也被打进
             // APK，以 libfrpcexec.so 的形式放在 nativeLibraryDir。这里通过环境变量
             // 告诉 agent "别下载、直接执行这个路径"。
@@ -220,7 +244,7 @@ public class AgentService extends Service {
             final Process cur = proc;
             new Thread(() -> pump(cur), "agent-out").start();
             new Thread(() -> supervise(cur, p), "agent-wait").start();
-        } catch (IOException e) {
+        } catch (Exception e) {
             log("[app] 启动失败：" + e.getMessage());
             running = false;
         }
@@ -263,7 +287,7 @@ public class AgentService extends Service {
         } catch (InterruptedException ignored) {
             return;
         }
-        if (!stopping) {
+        if (!stopping && !switchingToRoot && !Prefs.rootMode(this)) {
             Prefs latest = Prefs.load(this);
             startAgent(latest.server.isEmpty() ? initial : latest);
         }
@@ -273,9 +297,17 @@ public class AgentService extends Service {
         Process cur = proc;
         if (cur != null) {
             cur.destroy();
-            proc = null;
+            try {
+                if (!cur.waitFor(5, java.util.concurrent.TimeUnit.SECONDS)) {
+                    cur.destroyForcibly();
+                    cur.waitFor(3, java.util.concurrent.TimeUnit.SECONDS);
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            if (!cur.isAlive()) proc = null;
         }
-        running = false;
+        running = cur != null && cur.isAlive();
         releaseLocks();
     }
 

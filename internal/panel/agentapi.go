@@ -25,6 +25,26 @@ func (p *Panel) agentRegisterHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "安装令牌无效", http.StatusUnauthorized)
 		return
 	}
+	if req.DeviceID != "" {
+		if req.Os != "android" || len(req.DeviceID) > 256 || strings.TrimSpace(req.DeviceID) != req.DeviceID {
+			http.Error(w, "设备 ID 无效", http.StatusBadRequest)
+			return
+		}
+		agent, err := p.db.RegisterAndroidAgent(req)
+		if err != nil {
+			status := http.StatusInternalServerError
+			if err == errDeviceClaimConflict {
+				status = http.StatusConflict
+			}
+			if err == errDeviceClaimCredentials {
+				status = http.StatusUnauthorized
+			}
+			http.Error(w, err.Error(), status)
+			return
+		}
+		p.writeAgentRegistration(w, r, agent)
+		return
+	}
 	agent := &shared.Agent{
 		ID:           shared.NewToken(16),
 		Name:         req.Name,
@@ -38,7 +58,11 @@ func (p *Panel) agentRegisterHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	// 重装客户端（换目录、重新下载 agent）会重新注册。若不接管既有记录，
 	// 面板里会不断堆出同名僵尸客户端，用户分不清哪条是活的。
-	if old, ok := p.db.FindAgentToReuse(req.Name, req.Os, req.Arch, req.IPs); ok {
+	old, reuse := (*shared.Agent)(nil), false
+	if req.Os != "android" { // Android 无 device_id 时也绝不以名称/IP 推断身份。
+		old, reuse = p.db.FindAgentToReuse(req.Name, req.Os, req.Arch, req.IPs)
+	}
+	if reuse {
 		agent.ID = old.ID
 		if err := p.db.ReattachAgent(agent); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -48,6 +72,10 @@ func (p *Panel) agentRegisterHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	p.writeAgentRegistration(w, r, agent)
+}
+
+func (p *Panel) writeAgentRegistration(w http.ResponseWriter, r *http.Request, agent *shared.Agent) {
 	bindPort, _ := strconv.Atoi(p.db.GetSetting("frps_bind_port"))
 	resp := shared.RegisterResponse{
 		AgentID:    agent.ID,

@@ -220,6 +220,47 @@ func TestSelfUpdateIgnoresDowngrade(t *testing.T) {
 	}
 }
 
+func TestAndroidAPKManagedWith(t *testing.T) {
+	for _, tc := range []struct {
+		name, goos, marker string
+		want               bool
+	}{
+		{"APK agent", "linux", "1", true},
+		{"Termux without marker", "linux", "", false},
+		{"other Linux value", "linux", "true", false},
+		{"other Linux zero", "linux", "0", false},
+		{"Windows with marker", "windows", "1", false},
+		{"Darwin with marker", "darwin", "1", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := androidAPKManagedWith(tc.goos, tc.marker); got != tc.want {
+				t.Fatalf("androidAPKManagedWith(%q, %q) = %v, want %v", tc.goos, tc.marker, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestMaybeSelfUpdateAPKSkipsBeforeNetworkAndMemo(t *testing.T) {
+	var hits int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+	}))
+	defer srv.Close()
+	c := newTestClient(t)
+	oldVersion := Version
+	Version = "0.3.0"
+	defer func() { Version = oldVersion }()
+	if c.maybeSelfUpdateWith(&shared.AgentUpdate{Version: "0.4.0", URL: srv.URL, SHA256: "invalid"}, "linux", "1") {
+		t.Fatal("APK-managed agent must not hand off self-update")
+	}
+	if got := atomic.LoadInt32(&hits); got != 0 {
+		t.Fatalf("APK-managed agent requested an update: %d requests", got)
+	}
+	if _, err := os.Stat(c.updateMemoPath()); !os.IsNotExist(err) {
+		t.Fatalf("APK-managed agent changed update memo: %v", err)
+	}
+}
+
 // systemd 托管与自己拉进程是互斥的：都做会起两个 agent，
 // 各起一个 frpc，frps 会因 proxy 名重复把后来的踢掉。
 func TestUnderSystemdDetection(t *testing.T) {

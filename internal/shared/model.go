@@ -149,6 +149,9 @@ type RegisterRequest struct {
 	// AgentVersion 客户端 agent 二进制自身版本。没有它就无法判定哪台机器该升级，
 	// 也无法在面板上回答「这台机器跑的是哪个版本」——只有 frpc 版本是不够的。
 	AgentVersion string `json:"agent_version"`
+	DeviceID string `json:"device_id,omitempty"` // Android APK 的稳定设备标识；旧客户端不发送
+	AgentID string `json:"agent_id,omitempty"` // 认领历史身份时的原 ID
+	AgentToken string `json:"agent_token,omitempty"` // 认领历史身份时的原长期凭据
 }
 
 // RegisterResponse 注册成功后的凭据与 frps 连接信息。

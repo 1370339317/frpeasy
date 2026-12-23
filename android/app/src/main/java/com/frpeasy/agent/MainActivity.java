@@ -362,8 +362,15 @@ public class MainActivity extends Activity {
         // 无 su 时这两个调用立刻返回，不影响普通使用。
         final android.content.Context app = getApplicationContext();
         new Thread(() -> {
-            RootManager.stop();
-            RootManager.adoptRootStateToApp(app);
+            if (Prefs.rootMode(app) || Prefs.rootEver(app)) {
+                String stopped = RootManager.stop();
+                if (!stopped.contains("ROOT_STOP_OK") || !RootManager.adoptRootStateToApp(app)) {
+                    runOnUiThread(() -> toast("Root 身份迁移失败，未启动普通模式；请查看 Root 日志"));
+                    return;
+                }
+                // 只有 root 进程已停、身份已原子同步时才解除服务的 root_mode 防重保护。
+                Prefs.setRootMode(app, false);
+            }
             runOnUiThread(() -> {
                 Intent svc = new Intent(this, AgentService.class).setAction(AgentService.ACTION_START);
                 if (Build.VERSION.SDK_INT >= 26) {
@@ -386,10 +393,11 @@ public class MainActivity extends Activity {
         if (!want) {
             new Thread(() -> {
                 String out = RootManager.stop();
-                Prefs.setRootMode(MainActivity.this, false);
+                boolean ok = out.contains("ROOT_STOP_OK") && RootManager.adoptRootStateToApp(this);
+                if (ok) Prefs.setRootMode(this, false);
                 runOnUiThread(() -> {
                     appendLog(out);
-                    toast("已停止 Root 守护");
+                    toast(ok ? "已停止 Root 守护并同步身份" : "Root 停止/身份同步失败");
                 });
             }, "root-stop").start();
             return;
@@ -407,18 +415,20 @@ public class MainActivity extends Activity {
                 runOnUiThread(() -> toast("请先填写面板地址与安装令牌"));
                 return;
             }
+            if (!AgentService.stopForRoot(this)) {
+                AgentService.endRootTransition();
+                runOnUiThread(() -> toast("App agent 未退出，未启动 Root 守护"));
+                return;
+            }
             String out = RootManager.start(MainActivity.this, p);
             boolean ok = out.contains("ROOT_START_OK");
-            Prefs.setRootMode(MainActivity.this, ok);
             if (ok) {
-                // 停掉普通前台服务里的那份，避免同一设备两个 agent
-                Intent stop = new Intent(MainActivity.this, AgentService.class)
-                        .setAction(AgentService.ACTION_STOP);
-                startService(stop);
+                Prefs.setRootMode(MainActivity.this, true);
                 // root 模式由 run.sh 做 5 秒级守护循环；App 侧的闹钟/Job 看门狗必须撤掉，
                 // 否则它每次触发都会走 RootManager.start（先杀后拉），把隧道打断。
                 WatchdogReceiver.cancel(MainActivity.this);
             }
+            AgentService.endRootTransition();
             runOnUiThread(() -> {
                 appendLog(out);
                 toast(ok ? "Root 守护已启动" : "Root 守护启动失败，见日志");
@@ -441,12 +451,12 @@ public class MainActivity extends Activity {
         if (Prefs.rootMode(this) || cbRoot.isChecked()) {
             new Thread(() -> {
                 String out = RootManager.stop();
-                Prefs.setRootMode(MainActivity.this, false);
+                boolean ok = out.contains("ROOT_STOP_OK") && RootManager.adoptRootStateToApp(this);
+                if (ok) Prefs.setRootMode(this, false);
                 runOnUiThread(() -> {
-                    cbRoot.setChecked(false);
-                    rootAlive = 0;
+                    if (ok) { cbRoot.setChecked(false); rootAlive = 0; }
                     appendLog(out);
-                    toast("已停止 Root 守护（开机自启也已移除）");
+                    toast(ok ? "已停止 Root 守护（开机自启也已移除）" : "Root 停止/身份同步失败");
                 });
             }, "root-stop").start();
             return;

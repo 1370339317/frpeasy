@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -39,6 +40,8 @@ type Client struct {
 	agentID    string
 	agentTok   string
 	httpClient *http.Client
+	// 仅缓存确定的能力答复；网络错误及中间代理异常不能推断为旧面板。
+	deviceIdentityCapability int // 0 未知，1 支持，-1 旧面板
 
 	// lastFRPSRunning 上一次拉到的「面板侧 frps 是否在跑」。
 	// 只在 false→true 的跳变上强制重启 frpc（抢连），避免每轮都重启。
@@ -185,15 +188,110 @@ func (c *Client) loadState() error {
 	return nil
 }
 
-func (c *Client) saveState() {
+func (c *Client) saveState() error {
 	// 每次都带上当前 server：用户在面板里改过公网地址后，
 	// 「卸载前报备」必须用到新地址，否则报备会打到旧主机上。
-	b, _ := json.Marshal(state{AgentID: c.agentID, AgentTok: c.agentTok, Server: c.server})
-	_ = os.WriteFile(c.statePath(), b, 0o600)
+	if c.agentID == "" || c.agentTok == "" {
+		return fmt.Errorf("拒绝保存不完整的 agent 身份")
+	}
+	b, err := json.Marshal(state{AgentID: c.agentID, AgentTok: c.agentTok, Server: c.server})
+	if err != nil {
+		return err
+	}
+	// 同目录临时文件保证 rename 不跨设备；先同步内容再替换，最后同步目录。
+	// 随机临时名允许多个进程同时保存，不会互相截断正在读取的 state。
+	f, err := os.CreateTemp(c.dataDir, ".agent.state-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if err = f.Chmod(0o600); err == nil {
+		_, err = f.Write(b)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	for attempt := 0; ; attempt++ {
+		err = os.Rename(f.Name(), c.statePath())
+		if err == nil {
+			break
+		}
+		// Windows 的并发读取短暂占用目标文件句柄，拒绝替换时保留原件；
+		// 有界重试等待读句柄释放，绝不先删除原件制造身份缺失窗口。
+		if runtime.GOOS != "windows" || !os.IsPermission(err) || attempt >= 20 {
+			return err
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if runtime.GOOS != "windows" {
+		dir, err := os.Open(c.dataDir)
+		if err != nil {
+			return err
+		}
+		err = dir.Sync()
+		if closeErr := dir.Close(); err == nil {
+			err = closeErr
+		}
+		return err
+	}
+	return nil
 }
 
-// register 用安装令牌向面板注册，获取长期凭据与 frps 连接信息。
+var deviceUUID = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+func apkDeviceID() (string, error) {
+	if os.Getenv("FRPEASY_ANDROID_APK") != "1" {
+		return "", nil
+	}
+	id := strings.TrimSpace(os.Getenv("FRPEASY_DEVICE_ID"))
+	if !deviceUUID.MatchString(id) {
+		return "", fmt.Errorf("Android APK 缺少有效 FRPEASY_DEVICE_ID (UUID)")
+	}
+	return strings.ToLower(id), nil
+}
+
+// probeDeviceIdentityCapability 只将明确的 204/404 缓存为新/旧面板。
+// 未知响应（包括网关故障）必须返回错误，绝不能按旧版继续注册。
+func (c *Client) probeDeviceIdentityCapability() (bool, error) {
+	if c.deviceIdentityCapability != 0 {
+		return c.deviceIdentityCapability > 0, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(c.server, "/")+"/api/agent/device-identity-capability", nil)
+	if err != nil {
+		return false, err
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return false, fmt.Errorf("探测面板设备身份能力: %w", err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	switch resp.StatusCode {
+	case http.StatusNoContent:
+		c.deviceIdentityCapability = 1
+		return true, nil
+	case http.StatusNotFound:
+		c.deviceIdentityCapability = -1
+		return false, nil
+	default:
+		return false, fmt.Errorf("探测面板设备身份能力返回 %d", resp.StatusCode)
+	}
+}
+
+// register 用安装令牌向面板注册；APK 发送稳定设备标识并认领已有身份。
 func (c *Client) register() error {
+	deviceID, err := apkDeviceID()
+	if err != nil {
+		return err
+	}
 	req := shared.RegisterRequest{
 		InstallToken: c.installTok,
 		// PlatformName 在 Android 上返回 "android"（Go 编出来的二进制 GOOS 永远是
@@ -205,14 +303,26 @@ func (c *Client) register() error {
 		IPs:          shared.GetLocalIPs(),
 		FRPVersion:   c.frpc.CurrentVersion(),
 		AgentVersion: Version,
+		DeviceID:     deviceID,
+	}
+	if deviceID != "" && c.agentID != "" && c.agentTok != "" {
+		req.AgentID, req.AgentToken = c.agentID, c.agentTok
 	}
 	var resp shared.RegisterResponse
 	if err := c.postJSON("/api/agent/register", req, &resp); err != nil {
 		return err
 	}
+	if resp.AgentID == "" || resp.AgentToken == "" {
+		return fmt.Errorf("注册响应缺少 agent_id 或 agent_token")
+	}
+	if deviceID != "" && req.AgentID != "" && resp.AgentID != req.AgentID {
+		return fmt.Errorf("Android APK 认领身份失败: 面板返回不同 agent_id")
+	}
 	c.agentID = resp.AgentID
 	c.agentTok = resp.AgentToken
-	c.saveState()
+	if err := c.saveState(); err != nil {
+		return fmt.Errorf("保存注册身份失败: %w", err)
+	}
 	return nil
 }
 
@@ -434,7 +544,13 @@ func (c *Client) Run() error {
 	// 这里退避重试直到成功；网络恢复后自然会注册上。
 	if err := c.loadState(); err != nil || c.agentID == "" {
 		for attempt := 1; ; attempt++ {
-			rerr := c.register()
+			// 面板已经返回身份但落盘失败时，只重试落盘，不能重复注册新 ID。
+			var rerr error
+			if c.agentID != "" && c.agentTok != "" {
+				rerr = c.saveState()
+			} else {
+				rerr = c.register()
+			}
 			if rerr == nil {
 				log.Println("[agent] 已注册 agent_id=", c.agentID)
 				break
@@ -447,9 +563,31 @@ func (c *Client) Run() error {
 			time.Sleep(d)
 		}
 	} else {
+		// 仅新版面板可安全认领已有身份；旧面板的注册接口忽略 device_id，
+		// 每次调用都会产生一条无法上线的僵尸记录。探测异常时退避而非猜测。
+		if os.Getenv("FRPEASY_ANDROID_APK") == "1" {
+			for attempt := 1; ; attempt++ {
+				supported, err := c.probeDeviceIdentityCapability()
+				if err == nil && !supported {
+					log.Println("[agent] 面板不支持设备身份认领，复用已有本地身份")
+					break
+				}
+				if err == nil {
+					err = c.register()
+				}
+				if err == nil {
+					break
+				}
+				d := authBackoff(attempt)
+				log.Printf("[agent] APK 认领已有身份失败（第 %d 次，%s 后重试）: %v", attempt, d, err)
+				time.Sleep(d)
+			}
+		}
 		// 复用已有身份，但面板地址可能在两次启动之间变过（设置里改了公网地址）。
 		// 顺手写回 state，保证「卸载前报备」打到的是当前地址。
-		c.saveState()
+		if err := c.saveState(); err != nil {
+			log.Printf("[agent] 更新本地身份的面板地址失败（保留已有身份）: %v", err)
+		}
 	}
 
 	// frpc 保活独立成一个 goroutine：它可能要下载十几 MB，绝不能拖住心跳。
@@ -477,6 +615,17 @@ func (c *Client) Run() error {
 				if authFails == 1 {
 					log.Println("[agent] 面板拒绝本机凭据（agent_token 无效）。常见成因：面板重装/恢复过数据库，或安装令牌被重置。")
 					log.Println("[agent] 处理办法：在面板客户端页复制本平台的安装命令，在本机重新执行一次；期间会退避重试。")
+				}
+				// 旧面板即使凭据失效也不能拿已有 APK state 再注册：
+				// 它不理解身份认领，重试只会无限生成新记录。
+				if os.Getenv("FRPEASY_ANDROID_APK") == "1" && c.agentID != "" && c.agentTok != "" {
+					supported, probeErr := c.probeDeviceIdentityCapability()
+					if probeErr != nil || !supported {
+						d := authBackoff(authFails)
+						log.Printf("[agent] APK 身份能力不可用，保留原身份（%s 后重试）: %v", d, probeErr)
+						time.Sleep(d)
+						continue
+					}
 				}
 				if rerr := c.register(); rerr != nil {
 					d := authBackoff(authFails)
