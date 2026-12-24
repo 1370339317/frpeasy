@@ -80,9 +80,47 @@ class IdentityMigrationStaticTest(unittest.TestCase):
                             "I/O failure cannot silently look like successful adoption")
 
     def test_root_enable_failure_does_not_clear_previous_root_mode(self):
-        body = method(source("MainActivity.java"), r"\bapplyRootMode\s*\(\s*\)")
+        body = method(source("MainActivity.java"), r"private\s+void\s+applyRootMode\s*\(\s*\)")
         self.assertNotRegex(body, r"Prefs\.setRootMode\([^;]*,\s*ok\s*\)",
                             "failed root start must not erase a still-active previous root mode")
+
+    def test_restart_waits_for_old_daemon_before_replacing_lock(self):
+        body = method(source("RootManager.java"), r"\bstartLocked\s*\(\s*Context\s+\w+\s*,\s*Prefs\s+\w+\s*\)")
+        wait = body.find("ROOT_OLD_BUSY")
+        lock_clear = body.find("rm -rf $DIR/run.lock", wait)
+        launch = body.find("(setsid sh $DIR/run.sh", wait)
+        self.assertTrue(0 <= wait < lock_clear < launch,
+                        "old run.sh/agent must be waited out and stale lock cleared before launch")
+        self.assertIn("kill -9", body[:launch],
+                      "unresponsive old daemon must not be allowed to race the replacement")
+        self.assertIn("pidof frpc", body[:launch],
+                      "orphan frpc must be reaped with the old daemon")
+        self.assertIn("pidof frpeasy-agent", body[:launch],
+                      "agent lookup must use comm, not a full /proc scan")
+        self.assertNotIn("/proc/[0-9]*", body[:launch],
+                         "restart wait must not fork a tr for every /proc entry each second")
+        self.assertIn("echo -1000 > /proc/self/oom_score_adj", body,
+                      "root daemon must opt out of ordinary app LMKD reclaim")
+
+    def test_stale_empty_runner_lock_is_recovered(self):
+        body = method(source("RootManager.java"), r"\bstartLocked\s*\(\s*Context\s+\w+\s*,\s*Prefs\s+\w+\s*\)")
+        self.assertIn("*[!0-9]*|'') rm -rf $LOCK", body,
+                      "empty/non-numeric run.lock must be removed instead of exiting forever")
+
+    def test_root_mode_keeps_system_managed_watchdog(self):
+        body = method(source("MainActivity.java"), r"private\s+void\s+applyRootMode\s*\(\s*\)")
+        start = body.find("RootManager.start(")
+        mode = body.find("Prefs.setRootMode(", start)
+        schedule = body.find("WatchdogReceiver.schedule(", mode)
+        cancel = body.find("WatchdogReceiver.cancel(", mode)
+        self.assertTrue(0 <= start < mode < schedule,
+                        "root startup must install the JobScheduler fallback")
+        self.assertTrue(cancel < 0 or cancel > schedule,
+                        "successful root start must not cancel its watchdog")
+        boot = method(source("BootReceiver.java"), r"\bonReceive\s*\(\s*Context\s+\w+\s*,\s*Intent\s+\w+\s*\)")
+        root_branch = boot.find("if (rootMode)")
+        self.assertGreaterEqual(boot.find("WatchdogReceiver.schedule(ctx)", root_branch), 0,
+                                "BOOT_COMPLETED / package replacement must re-arm root watchdog")
 
 
 if __name__ == "__main__":

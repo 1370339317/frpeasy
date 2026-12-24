@@ -390,11 +390,15 @@ public class MainActivity extends Activity {
      */
     private void applyRootMode() {
         final boolean want = cbRoot.isChecked();
+        toast(want ? "正在重启 Root 守护…" : "正在停止 Root 守护…");
         if (!want) {
             new Thread(() -> {
                 String out = RootManager.stop();
                 boolean ok = out.contains("ROOT_STOP_OK") && RootManager.adoptRootStateToApp(this);
-                if (ok) Prefs.setRootMode(this, false);
+                if (ok) {
+                    Prefs.setRootMode(this, false);
+                    WatchdogReceiver.cancel(this);
+                }
                 runOnUiThread(() -> {
                     appendLog(out);
                     toast(ok ? "已停止 Root 守护并同步身份" : "Root 停止/身份同步失败");
@@ -424,9 +428,9 @@ public class MainActivity extends Activity {
             boolean ok = out.contains("ROOT_START_OK");
             if (ok) {
                 Prefs.setRootMode(MainActivity.this, true);
-                // root 模式由 run.sh 做 5 秒级守护循环；App 侧的闹钟/Job 看门狗必须撤掉，
-                // 否则它每次触发都会走 RootManager.start（先杀后拉），把隧道打断。
-                WatchdogReceiver.cancel(MainActivity.this);
+                // 系统可能把整棵 root 进程树（run.sh/agent/frpc）一起清掉。
+                // JobScheduler 只做 isRunning() 检查，真死了才拉回，活着绝不会打断隧道。
+                WatchdogReceiver.schedule(MainActivity.this);
             }
             AgentService.endRootTransition();
             runOnUiThread(() -> {
@@ -452,7 +456,10 @@ public class MainActivity extends Activity {
             new Thread(() -> {
                 String out = RootManager.stop();
                 boolean ok = out.contains("ROOT_STOP_OK") && RootManager.adoptRootStateToApp(this);
-                if (ok) Prefs.setRootMode(this, false);
+                if (ok) {
+                    Prefs.setRootMode(this, false);
+                    WatchdogReceiver.cancel(this);
+                }
                 runOnUiThread(() -> {
                     if (ok) { cbRoot.setChecked(false); rootAlive = 0; }
                     appendLog(out);

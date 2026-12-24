@@ -81,17 +81,14 @@ final class RootManager {
         return out.contains("uid=0");
     }
 
-    /** 是否已有 root 守护在运行（按 /proc 里的 cmdline 前缀判断）。 */
+    /** 是否已有 root 守护在运行（agent 的 comm 为 frpeasy-agent）。 */
     static boolean isRunning() {
         String out = execSu("""
-                D=/data/local/tmp/frpeasy-root
-                for p in /proc/[0-9]*; do
-                  cmd=$(tr '\\0' ' ' < $p/cmdline 2>/dev/null) || continue
-                  case "$cmd" in
-                    $D/frpeasy-agent*) echo ALIVE; exit 0 ;;
-                  esac
-                done 2>/dev/null
-                echo DEAD
+                if [ -n "$(pidof frpeasy-agent 2>/dev/null)" ]; then
+                  echo ALIVE
+                else
+                  echo DEAD
+                fi
                 """);
         return out.contains("ALIVE");
     }
@@ -178,14 +175,18 @@ final class RootManager {
                 "if ! mkdir $LOCK 2>/dev/null; then\n" +
                 "  old=$(cat $LOCK/pid 2>/dev/null)\n" +
                 "  if [ -z \"$old\" ]; then sleep 1; old=$(cat $LOCK/pid 2>/dev/null); fi\n" +
-                "  case \"$old\" in *[!0-9]*|'') exit 0 ;; esac\n" +
-                "  if [ -d /proc/$old ]; then exit 0; fi\n" +
-                // Remove stale lock only when its owner has definitely disappeared.
-                "  rm -rf $LOCK; mkdir $LOCK 2>/dev/null || exit 0\n" +
+                "  case \"$old\" in *[!0-9]*|'') rm -rf $LOCK ;; esac\n" +
+                "  if [ -d $LOCK ]; then\n" +
+                "    if [ -d /proc/$old ]; then exit 0; fi\n" +
+                "    rm -rf $LOCK\n" +
+                "  fi\n" +
+                "  mkdir $LOCK 2>/dev/null || exit 0\n" +
                 "fi\n" +
                 "echo $$ > $LOCK/pid\n" +
                 "trap 'old=$(cat $LOCK/pid 2>/dev/null); [ \"$old\" = \"$$\" ] && rm -rf $LOCK' EXIT\n" +
                 "echo \"[run.sh] start\" >> $DIR/run.log\n" +
+                // Root 守护常驻：禁止 LMKD 因普通 App 的内存压力把整组回收。
+                "echo -1000 > /proc/self/oom_score_adj 2>/dev/null || true\n" +
                 // 不再等 /proc/net/route 的默认路由：Android 10+ 的路由在每网络独立表，
                 // 主表可能根本没有 00000000 这一行 → 会把启动卡死 180 秒（实测这台就是）。
                 // 网络没就绪由 agent 自己的注册重试（2s→30s 封顶）兜底，这里直接进循环。
@@ -246,35 +247,77 @@ final class RootManager {
                 "  mv -f $DIR/data/agent.state.tmp $DIR/data/agent.state\n" +
                 "  echo \"[start] state adopted from app\" >> $DIR/run.log\n" +
                 "fi\n" +
-                "for p in /proc/[0-9]*; do\n" +
-                "  pid=${p#/proc/}\n" +
-                "  [ \"$pid\" = \"$$\" ] && continue\n" +
-                "  cmd=$(tr '\\0' ' ' < $p/cmdline 2>/dev/null) || continue\n" +
-                "  case \"$cmd\" in\n" +
-                "    \"$DIR/frpeasy-agent\"*) kill $pid 2>/dev/null || true ;;\n" +
-                "    \"sh $DIR/run.sh\"*) kill $pid 2>/dev/null || true ;;\n" +
-                "    \"/system/bin/sh $DIR/run.sh\"*) kill $pid 2>/dev/null || true ;;\n" +
-                "  esac\n" +
-                "done 2>/dev/null\n" +
-                "sleep 1\n" +
-                "old=$(cat $DIR/run.lock/pid 2>/dev/null); if [ -z \"$old\" ] || [ ! -d /proc/$old ]; then rm -rf $DIR/run.lock; fi\n" +
+                // run.sh 的 pid 就在锁里；agent/frpc 的 comm 名固定，用 toybox pidof
+                // 一次取回。别每轮把上千个 /proc/*/cmdline 都 fork 一个 tr —— 实测
+                // 那样一次“开始”要 25 秒，因为同一批进程被反复扫 8 秒。
+                "OLDRUN=\n" +
+                "old=$(cat $DIR/run.lock/pid 2>/dev/null || true)\n" +
+                "case \"$old\" in\n" +
+                "  *[!0-9]*|'') ;;\n" +
+                "  *)\n" +
+                "    if [ -d /proc/$old ]; then\n" +
+                "      c=$(tr '\\0' ' ' < /proc/$old/cmdline 2>/dev/null || true)\n" +
+                "      case \"$c\" in\n" +
+                "        \"sh $DIR/run.sh\"*|\"/system/bin/sh $DIR/run.sh\"*) OLDRUN=$old ;;\n" +
+                "      esac\n" +
+                "    fi\n" +
+                "    ;;\n" +
+                "esac\n" +
+                "if [ -n \"$OLDRUN\" ]; then kill $OLDRUN 2>/dev/null || true; fi\n" +
+                "PIDS=\"$(pidof frpeasy-agent 2>/dev/null || true) $(pidof frpc 2>/dev/null || true)\"\n" +
+                "for p in $PIDS; do kill $p 2>/dev/null || true; done\n" +
+                // 必须等旧 run.sh / agent 真正退出再起新实例。
+                // 旧 run.sh 还在时新实例会读到活的 run.lock 并 exit 0；
+                // 随后旧实例也退出，就出现“点开始后彻底离线、一个都不剩”。
+                "i=0\n" +
+                "while [ $i -lt 8 ]; do\n" +
+                "  if [ -z \"$OLDRUN\" ]; then\n" +
+                "    o=$(cat $DIR/run.lock/pid 2>/dev/null || true)\n" +
+                "    case \"$o\" in\n" +
+                "      *[!0-9]*|'') ;;\n" +
+                "      *)\n" +
+                "        if [ -d /proc/$o ]; then\n" +
+                "          c=$(tr '\\0' ' ' < /proc/$o/cmdline 2>/dev/null || true)\n" +
+                "          case \"$c\" in\n" +
+                "            \"sh $DIR/run.sh\"*|\"/system/bin/sh $DIR/run.sh\"*) OLDRUN=$o ;;\n" +
+                "          esac\n" +
+                "        fi\n" +
+                "        ;;\n" +
+                "    esac\n" +
+                "  fi\n" +
+                "  alive=0\n" +
+                "  if [ -n \"$OLDRUN\" ] && [ -d /proc/$OLDRUN ]; then\n" +
+                "    c=$(tr '\\0' ' ' < /proc/$OLDRUN/cmdline 2>/dev/null || true)\n" +
+                "    case \"$c\" in\n" +
+                "      \"sh $DIR/run.sh\"*|\"/system/bin/sh $DIR/run.sh\"*) alive=1 ;;\n" +
+                "    esac\n" +
+                "  fi\n" +
+                "  P1=$(pidof frpeasy-agent 2>/dev/null || true)\n" +
+                "  P2=$(pidof frpc 2>/dev/null || true)\n" +
+                "  if [ -n \"$P1$P2\" ]; then alive=1; fi\n" +
+                "  if [ $alive -eq 0 ]; then break; fi\n" +
+                "  if [ $i -ge 2 ]; then\n" +
+                "    if [ -n \"$OLDRUN\" ]; then kill -9 $OLDRUN 2>/dev/null || true; fi\n" +
+                "    for p in $P1 $P2; do kill -9 $p 2>/dev/null || true; done\n" +
+                "  fi\n" +
+                "  sleep 1\n" +
+                "  i=$((i+1))\n" +
+                "done\n" +
+                "if [ $alive -ne 0 ]; then echo ROOT_OLD_BUSY; exit 1; fi\n" +
+                "rm -rf $DIR/run.lock\n" +
                 "if command -v setsid >/dev/null 2>&1; then\n" +
                 "  (setsid sh $DIR/run.sh >/dev/null 2>&1 </dev/null &)\n" +
                 "else\n" +
                 "  (sh $DIR/run.sh >/dev/null 2>&1 </dev/null &)\n" +
                 "fi\n" +
                 "echo \"[start] launched\" >> $DIR/run.log\n" +
-                "sleep 2\n" +
-                // 找真实 pid（走 /proc cmdline 前缀，不能用 ps|grep —— 会抓到 su 自己）
+                "sleep 1\n" +
+                // 等新 agent 的 comm 出现（pidof 只返回 comm 精确匹配的 pid）。
                 "PID=\n" +
                 "j=0\n" +
                 "while [ $j -lt 10 ] && [ -z \"$PID\" ]; do\n" +
-                "  for p in /proc/[0-9]*; do\n" +
-                "    pid=${p#/proc/}\n" +
-                "    cmd=$(tr '\\0' ' ' < $p/cmdline 2>/dev/null) || continue\n" +
-                "    case \"$cmd\" in \"$DIR/frpeasy-agent\"*) PID=$pid; break ;; esac\n" +
-                "  done 2>/dev/null\n" +
-                "  [ -n \"$PID\" ] || { j=$((j+1)); sleep 1; }\n" +
+                "  for p in $(pidof frpeasy-agent 2>/dev/null || true); do PID=$p; break; done\n" +
+                "  if [ -z \"$PID\" ]; then j=$((j+1)); sleep 1; fi\n" +
                 "done\n" +
                 "if [ -z \"$PID\" ]; then echo PID_NOT_FOUND; exit 1; fi\n" +
                 "echo $PID > $DIR/agent.pid\n" +
@@ -390,23 +433,41 @@ final class RootManager {
     private static String stopLocked() {
         String script =
                 "D=" + DIR + "\n" +
-                "for p in /proc/[0-9]*; do\n" +
-                "  pid=${p#/proc/}\n" +
-                "  cmd=$(tr '\\0' ' ' < $p/cmdline 2>/dev/null) || continue\n" +
-                "  case \"$cmd\" in\n" +
-                "    \"$D/frpeasy-agent\"*) kill $pid 2>/dev/null || true ;;\n" +
-                "    \"sh $D/run.sh\"*) kill $pid 2>/dev/null || true ;;\n" +
-                "    \"/system/bin/sh $D/run.sh\"*) kill $pid 2>/dev/null || true ;;\n" +
-                "  esac\n" +
-                "done 2>/dev/null\n" +
+                "OLDRUN=\n" +
+                "old=$(cat $D/run.lock/pid 2>/dev/null || true)\n" +
+                "case \"$old\" in\n" +
+                "  *[!0-9]*|'') ;;\n" +
+                "  *)\n" +
+                "    if [ -d /proc/$old ]; then\n" +
+                "      c=$(tr '\\0' ' ' < /proc/$old/cmdline 2>/dev/null || true)\n" +
+                "      case \"$c\" in\n" +
+                "        \"sh $D/run.sh\"*|\"/system/bin/sh $D/run.sh\"*) OLDRUN=$old ;;\n" +
+                "      esac\n" +
+                "    fi\n" +
+                "    ;;\n" +
+                "esac\n" +
+                "if [ -n \"$OLDRUN\" ]; then kill $OLDRUN 2>/dev/null || true; fi\n" +
+                "PIDS=\"$(pidof frpeasy-agent 2>/dev/null || true) $(pidof frpc 2>/dev/null || true)\"\n" +
+                "for p in $PIDS; do kill $p 2>/dev/null || true; done\n" +
                 "rm -f /data/adb/service.d/frpeasy-agent.sh\n" +
                 "rm -f $D/agent.pid\n" +
                 "rm -rf $D/run.lock\n" +
-                "sleep 1\n" +
-                "for p in /proc/[0-9]*; do\n" +
-                "  cmd=$(tr '\\0' ' ' < $p/cmdline 2>/dev/null) || continue\n" +
-                "  case \"$cmd\" in \"$D/frpeasy-agent\"*|\"sh $D/run.sh\"*|\"/system/bin/sh $D/run.sh\"*) echo ROOT_STOP_BUSY; exit 1 ;; esac\n" +
-                "done 2>/dev/null\n" +
+                "i=0\n" +
+                "while [ $i -lt 8 ]; do\n" +
+                "  alive=0\n" +
+                "  if [ -n \"$OLDRUN\" ] && [ -d /proc/$OLDRUN ]; then alive=1; fi\n" +
+                "  P1=$(pidof frpeasy-agent 2>/dev/null || true)\n" +
+                "  P2=$(pidof frpc 2>/dev/null || true)\n" +
+                "  if [ -n \"$P1$P2\" ]; then alive=1; fi\n" +
+                "  if [ $alive -eq 0 ]; then break; fi\n" +
+                "  if [ $i -ge 2 ]; then\n" +
+                "    if [ -n \"$OLDRUN\" ]; then kill -9 $OLDRUN 2>/dev/null || true; fi\n" +
+                "    for p in $P1 $P2; do kill -9 $p 2>/dev/null || true; done\n" +
+                "  fi\n" +
+                "  sleep 1\n" +
+                "  i=$((i+1))\n" +
+                "done\n" +
+                "if [ $alive -ne 0 ]; then echo ROOT_STOP_BUSY; exit 1; fi\n" +
                 "echo ROOT_STOP_OK\n";
         return execSu(script);
     }

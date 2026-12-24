@@ -92,28 +92,35 @@ public class WatchdogReceiver extends BroadcastReceiver {
         }
     }
 
-    /** 安排下一次检查（同时刷新 JobScheduler）。只给非 root 模式用。 */
+    /**
+     * 安排下一次检查（刷新 AlarmManager / JobScheduler）。
+     *
+     * Root 模式也要保留这把「App 进程里」的兜底：run.sh 的守护循环能扛住 agent 自己退出，
+     * 但如果系统把 root 进程整棵杀光，run.sh 也一起没了。JobScheduler 由系统托管、
+     * 每 15 分钟只做一次 isRunning()；真的死了才拉回。不能在活着时重启。
+     *
+     * Root 模式不挂 5 分钟 AlarmManager（少一次无谓唤醒），只留 JobScheduler。
+     */
     static void schedule(Context ctx) {
-        if (Prefs.rootMode(ctx)) {
-            return;
-        }
-        try {
-            AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
-            if (am != null) {
-                Intent i = new Intent(ctx, WatchdogReceiver.class).setAction(ACTION_WATCHDOG);
-                int f = PendingIntent.FLAG_UPDATE_CURRENT;
-                if (Build.VERSION.SDK_INT >= 23) {
-                    f |= PendingIntent.FLAG_IMMUTABLE;
+        if (!Prefs.rootMode(ctx)) {
+            try {
+                AlarmManager am = (AlarmManager) ctx.getSystemService(Context.ALARM_SERVICE);
+                if (am != null) {
+                    Intent i = new Intent(ctx, WatchdogReceiver.class).setAction(ACTION_WATCHDOG);
+                    int f = PendingIntent.FLAG_UPDATE_CURRENT;
+                    if (Build.VERSION.SDK_INT >= 23) {
+                        f |= PendingIntent.FLAG_IMMUTABLE;
+                    }
+                    PendingIntent pi = PendingIntent.getBroadcast(ctx, ALARM_REQ, i, f);
+                    long at = System.currentTimeMillis() + 5 * 60 * 1000L;
+                    if (Build.VERSION.SDK_INT >= 23) {
+                        am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi);
+                    } else {
+                        am.set(AlarmManager.RTC_WAKEUP, at, pi);
+                    }
                 }
-                PendingIntent pi = PendingIntent.getBroadcast(ctx, ALARM_REQ, i, f);
-                long at = System.currentTimeMillis() + 5 * 60 * 1000L;
-                if (Build.VERSION.SDK_INT >= 23) {
-                    am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi);
-                } else {
-                    am.set(AlarmManager.RTC_WAKEUP, at, pi);
-                }
+            } catch (Throwable ignored) {
             }
-        } catch (Throwable ignored) {
         }
         try {
             JobScheduler js = (JobScheduler) ctx.getSystemService(Context.JOB_SCHEDULER_SERVICE);

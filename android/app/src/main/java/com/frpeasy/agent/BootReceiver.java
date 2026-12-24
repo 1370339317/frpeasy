@@ -38,6 +38,9 @@ public class BootReceiver extends BroadcastReceiver {
             return;
         }
         if (rootMode) {
+            // 系统托管兜底：即使系统把 service.d 拉起的整棵 root 进程树杀掉，
+            // 15 分钟级 JobScheduler 也会检查并在确实没运行时恢复。
+            WatchdogReceiver.schedule(ctx);
             // 区分两种广播：
             //  · MY_PACKAGE_REPLACED（覆盖安装新 APK）：必须强制重来一次，
             //    让 RootManager 把 /data/local/tmp 下的二进制换成新包里的版本；
