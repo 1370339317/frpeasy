@@ -87,6 +87,14 @@ public class WatchdogReceiver extends BroadcastReceiver {
             if (RootManager.isRunning()) {
                 return;
             }
+            if (!RootManager.available()) {
+                // root 掉了：继续反复 su 只会一直失败；解除陈旧 root_mode 并转普通模式看门狗。
+                Prefs.setRootMode(ctx, false);
+                AgentService.appendLog("[root] 未检测到 su，停用 Root 模式并改用普通模式");
+                WatchdogReceiver.schedule(ctx);
+                revive(ctx);
+                return;
+            }
             RootManager.start(ctx.getApplicationContext(), p);
         } catch (Throwable ignored) {
         }

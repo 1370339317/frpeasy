@@ -59,18 +59,68 @@ class IdentityMigrationStaticTest(unittest.TestCase):
         self.assertIn('optString("agent_token")', comparison)
         self.assertNotIn('optString("server")', comparison)
 
-    def test_normal_start_requires_successful_adoption_and_clears_mode_before_service(self):
-        body = method(source("MainActivity.java"), r"private\s+void\s+startAgent\s*\(\s*\)")
-        stop = body.find("RootManager.stop()")
-        adopt = body.find("RootManager.adoptRootStateToApp(")
-        clear = body.find("Prefs.setRootMode(", stop)
-        service = body.find("startForegroundService(svc)", stop)
-        self.assertTrue(0 <= stop < adopt < clear < service,
-                        "stop -> verified adoption -> clear root_mode -> service start required")
-        self.assertRegex(body[stop:clear], r"if\s*\([^;]*!RootManager\.adoptRootStateToApp\(",
-                         "adoption result must be checked before clearing root_mode")
-        self.assertRegex(body[stop:clear], r"if\s*\([^;]*!stopped\.contains\(",
-                         "root stop result must be checked before adoption")
+    def test_prepare_normal_is_strict_when_su_works_and_degrades_when_it_is_gone(self):
+        body = method(source("RootManager.java"),
+                      r"static\s+String\s+prepareNormal\s*\(\s*Context\s+\w+\s*\)")
+        avail = body.find("!available()")
+        no_su = body.find("NORMAL_NO_SU", avail)
+        stop = body.find("stopLocked()")
+        stop_check = body.find("ROOT_STOP_OK", stop)
+        adopt = body.find("adoptRootStateToApp(", stop_check)
+        ok = body.find("NORMAL_ROOT_RETIRED", adopt)
+        self.assertTrue(0 <= avail < no_su < stop < stop_check < adopt < ok,
+                        "su 可用时必须 stop -> ROOT_STOP_OK -> adopt 全部成功才返回 RETIRED")
+        self.assertRegex(body[stop:ok], r"if\s*\(!stopped\.contains\(\"ROOT_STOP_OK\"\)\)",
+                         "root stop failure must not clear root_mode")
+        self.assertRegex(body[stop_check:ok], r"if\s*\(!adoptRootStateToApp\(",
+                         "adoption failure must not clear root_mode")
+        self.assertIn('return "ROOT_ADOPT_FAILED"', body)
+        self.assertIn("return NORMAL_NO_SU;", body[avail:stop],
+                      "su 不可用时必须明确返回可降级结果，而不是伪装清理成功")
+
+    def test_normal_start_clears_root_mode_only_after_verified_retirement_or_no_su(self):
+        start = method(source("MainActivity.java"), r"private\s+void\s+startAgent\s*\(\s*\)")
+        self.assertIn("applyRootMode(true)", start)
+        self.assertIn("startNormalMode()", start)
+        body = method(source("MainActivity.java"),
+                      r"private\s+void\s+startNormalMode\s*\(\s*\)")
+        prep = body.find("RootManager.prepareNormal(")
+        no_su = body.find("NORMAL_NO_SU", prep)
+        retired = body.find("NORMAL_ROOT_RETIRED", prep)
+        clear = body.find("Prefs.setRootMode(", retired)
+        service = body.find("launchNormalService(", clear)
+        self.assertTrue(0 <= prep < no_su < retired < clear < service,
+                        "prepareNormal -> clear root_mode -> launch normal service required")
+        self.assertRegex(body[prep:clear],
+                         r"if\s*\(!noSu\s*&&\s*!RootManager\.NORMAL_ROOT_RETIRED\.equals\(prepared\)\)",
+                         "su 可用但迁移失败时必须中止并报错，不能清 root_mode 启动")
+        self.assertRegex(body[prep:clear], r"toast\(\"Root 身份迁移失败")
+
+    def test_root_start_without_su_switches_to_normal_and_starts_mapping(self):
+        body = method(source("MainActivity.java"),
+                      r"private\s+void\s+applyRootMode\s*\(\s*final\s+boolean\s+\w+\s*\)")
+        no_su = body.find("if (!RootManager.available())")
+        clear = body.find("Prefs.setRootMode(", no_su)
+        schedule = body.find("WatchdogReceiver.schedule(", clear)
+        start = body.find("if (fromStart)", schedule)
+        launch = body.find("launchNormalService(", start)
+        self.assertTrue(0 <= no_su < clear < schedule < start < launch,
+                        "root 启动时 su 不可用必须清陈旧 root_mode、改普通看门狗并启动普通服务")
+        self.assertIn("cbRoot.setChecked(false)", body[no_su:launch])
+
+    def test_boot_and_watchdog_degrade_after_root_is_lost(self):
+        boot = method(source("BootReceiver.java"),
+                      r"\bonReceive\s*\(\s*Context\s+\w+\s*,\s*Intent\s+\w+\s*\)")
+        self.assertIn("RootManager.prepareNormal(", boot)
+        self.assertIn("RootManager.NORMAL_NO_SU", boot)
+        self.assertIn('if (!RootManager.available())', boot)
+        wd = method(source("WatchdogReceiver.java"),
+                    r"static\s+void\s+reviveRoot\s*\(\s*Context\s+\w+\s*,\s*Prefs\s+\w+\s*\)")
+        avail = wd.find("!RootManager.available()")
+        mode = wd.find("Prefs.setRootMode(", avail)
+        revive = wd.find("revive(ctx)", mode)
+        self.assertTrue(0 <= avail < mode < revive,
+                        "root 看门狗发现无 su 后要清 root_mode 并走普通模式复活")
 
     def test_root_adoption_failure_must_be_reported_to_caller(self):
         body = method(source("RootManager.java"), r"\badoptRootStateToApp\s*\(\s*Context\s+\w+\s*\)")
@@ -80,7 +130,8 @@ class IdentityMigrationStaticTest(unittest.TestCase):
                             "I/O failure cannot silently look like successful adoption")
 
     def test_root_enable_failure_does_not_clear_previous_root_mode(self):
-        body = method(source("MainActivity.java"), r"private\s+void\s+applyRootMode\s*\(\s*\)")
+        body = method(source("MainActivity.java"),
+                      r"private\s+void\s+applyRootMode\s*\(\s*final\s+boolean\s+\w+\s*\)")
         self.assertNotRegex(body, r"Prefs\.setRootMode\([^;]*,\s*ok\s*\)",
                             "failed root start must not erase a still-active previous root mode")
 
@@ -108,7 +159,8 @@ class IdentityMigrationStaticTest(unittest.TestCase):
                       "empty/non-numeric run.lock must be removed instead of exiting forever")
 
     def test_root_mode_keeps_system_managed_watchdog(self):
-        body = method(source("MainActivity.java"), r"private\s+void\s+applyRootMode\s*\(\s*\)")
+        body = method(source("MainActivity.java"),
+                      r"private\s+void\s+applyRootMode\s*\(\s*final\s+boolean\s+\w+\s*\)")
         start = body.find("RootManager.start(")
         mode = body.find("Prefs.setRootMode(", start)
         schedule = body.find("WatchdogReceiver.schedule(", mode)

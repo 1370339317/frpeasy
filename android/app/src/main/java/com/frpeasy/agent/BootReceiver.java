@@ -53,7 +53,16 @@ public class BootReceiver extends BroadcastReceiver {
             new Thread(() -> {
                 try {
                     if (force || !RootManager.isRunning()) {
-                        RootManager.start(app, p);
+                        if (!RootManager.available()) {
+                            // root 掉了的机器重启后不能只尝试 Root 然后静默失败：
+                            // 清掉陈旧 root_mode，降级拉起普通前台服务。
+                            Prefs.setRootMode(app, false);
+                            AgentService.appendLog("[boot] 未检测到 su，Root 模式不可用，改用普通模式启动");
+                            WatchdogReceiver.schedule(app);
+                            startService(ctx, app);
+                        } else {
+                            RootManager.start(app, p);
+                        }
                     }
                 } finally {
                     pr.finish();
@@ -70,10 +79,15 @@ public class BootReceiver extends BroadcastReceiver {
             final Context app = ctx.getApplicationContext();
             new Thread(() -> {
                 try {
-                    String stopped = RootManager.stop();
-                    if (!stopped.contains("ROOT_STOP_OK") || !RootManager.adoptRootStateToApp(app)) {
-                        AgentService.appendLog("[boot] Root 身份迁移失败，未启动普通模式");
+                    String prepared = RootManager.prepareNormal(app);
+                    boolean noSu = RootManager.NORMAL_NO_SU.equals(prepared);
+                    if (!noSu && !RootManager.NORMAL_ROOT_RETIRED.equals(prepared)) {
+                        AgentService.appendLog("[boot] Root 身份迁移失败，未启动普通模式: " + prepared);
                         return;
+                    }
+                    Prefs.setRootMode(app, false);
+                    if (noSu) {
+                        AgentService.appendLog("[boot] 未检测到 su，跳过旧 Root 清理，按普通模式启动");
                     }
                     WatchdogReceiver.schedule(app);
                     startService(ctx, app);

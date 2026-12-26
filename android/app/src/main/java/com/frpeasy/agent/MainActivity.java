@@ -352,35 +352,51 @@ public class MainActivity extends Activity {
 
         if (cbRoot.isChecked()) {
             // 交给 root 守护：它脱离 App 进程，App 被杀也不受影响
-            applyRootMode();
+            // fromStart=true：若本机 su 已不可用，直接降级启动普通模式，
+            // 不让「Root 掉了 → 普通模式也启动不了」把设备锁死。
+            applyRootMode(true);
             return;
         }
-        // 切到普通（前台服务）模式：
-        //  1) 停掉可能残留的 root 守护（否则两个 agent 同时在线）；
-        //  2) 把 root 侧的 agent.state 取回 App 数据目录 → 沿用同一个 agent_id，
-        //     面板不会多出一台客户端、已绑定的隧道继续有效。
-        // 无 su 时这两个调用立刻返回，不影响普通使用。
+        startNormalMode();
+    }
+
+    /**
+     * 普通（前台服务）模式：
+     *  1) su 可用：停掉 root 守护并把 root 侧 agent.state 取回 App 数据目录，
+     *     沿用同一个 agent_id；任一步失败仍不启动，避免两个身份同时在线。
+     *  2) su 不可用（root 掉了）：跳过无法执行的清理，清掉 root_mode 后按普通
+     *     模式启动；APK 的 device_id / 本地 state 仍在，面板按 device_id 认回
+     *     原 agent_id，已绑定隧道可以继续用。
+     */
+    private void startNormalMode() {
         final android.content.Context app = getApplicationContext();
         new Thread(() -> {
             if (Prefs.rootMode(app) || Prefs.rootEver(app)) {
-                String stopped = RootManager.stop();
-                if (!stopped.contains("ROOT_STOP_OK") || !RootManager.adoptRootStateToApp(app)) {
+                String prepared = RootManager.prepareNormal(app);
+                boolean noSu = RootManager.NORMAL_NO_SU.equals(prepared);
+                if (!noSu && !RootManager.NORMAL_ROOT_RETIRED.equals(prepared)) {
+                    AgentService.appendLog("[app] Root 身份迁移失败，未启动普通模式: " + prepared);
                     runOnUiThread(() -> toast("Root 身份迁移失败，未启动普通模式；请查看 Root 日志"));
                     return;
                 }
-                // 只有 root 进程已停、身份已原子同步时才解除服务的 root_mode 防重保护。
+                // 只有 root 已停且身份同步成功，或明确确认 su 不可用降级时才解除防重保护。
                 Prefs.setRootMode(app, false);
-            }
-            runOnUiThread(() -> {
-                Intent svc = new Intent(this, AgentService.class).setAction(AgentService.ACTION_START);
-                if (Build.VERSION.SDK_INT >= 26) {
-                    startForegroundService(svc);
-                } else {
-                    startService(svc);
+                if (noSu) {
+                    AgentService.appendLog("[app] 未检测到 su，跳过旧 Root 清理，按普通模式启动（沿用本机设备身份）");
                 }
-                toast("已启动，正在连接面板");
-            });
+            }
+            runOnUiThread(() -> launchNormalService("已启动，正在连接面板"));
         }, "prep-service").start();
+    }
+
+    private void launchNormalService(String message) {
+        Intent svc = new Intent(this, AgentService.class).setAction(AgentService.ACTION_START);
+        if (Build.VERSION.SDK_INT >= 26) {
+            startForegroundService(svc);
+        } else {
+            startService(svc);
+        }
+        toast(message);
     }
 
     /**
@@ -389,10 +405,26 @@ public class MainActivity extends Activity {
      * 所有 su 调用都在后台线程：首次调用会弹 Magisk 授权框，在 UI 线程等会 ANR。
      */
     private void applyRootMode() {
+        applyRootMode(false);
+    }
+
+    private void applyRootMode(final boolean fromStart) {
         final boolean want = cbRoot.isChecked();
-        toast(want ? "正在重启 Root 守护…" : "正在停止 Root 守护…");
+        toast(want
+                ? (fromStart ? "正在检测 Root 环境…" : "正在重启 Root 守护…")
+                : "正在停止 Root 守护…");
         if (!want) {
             new Thread(() -> {
+                if (!RootManager.available()) {
+                    Prefs.setRootMode(MainActivity.this, false);
+                    WatchdogReceiver.cancel(MainActivity.this);
+                    AgentService.appendLog("[root] 未检测到 su，无法清理 Root 守护；已清除陈旧的 Root 模式开关");
+                    runOnUiThread(() -> {
+                        cbRoot.setChecked(false);
+                        toast("未检测到 su，已清除 Root 模式");
+                    });
+                    return;
+                }
                 String out = RootManager.stop();
                 boolean ok = out.contains("ROOT_STOP_OK") && RootManager.adoptRootStateToApp(this);
                 if (ok) {
@@ -408,9 +440,19 @@ public class MainActivity extends Activity {
         }
         new Thread(() -> {
             if (!RootManager.available()) {
+                // root 掉了：root_mode 是陈旧开关，必须清掉，否则普通服务会被
+                // AgentService.onStartCommand 里的 root_mode 防重保护直接挡掉。
+                Prefs.setRootMode(MainActivity.this, false);
+                WatchdogReceiver.schedule(MainActivity.this); // 改回普通模式看门狗
+                AgentService.appendLog("[root] 未检测到 su（需要 Magisk / KernelSU 授权），停用 Root 模式"
+                        + (fromStart ? "并改用普通模式启动" : ""));
                 runOnUiThread(() -> {
                     cbRoot.setChecked(false);
-                    toast("未检测到 su（需要 Magisk / KernelSU 授权）");
+                    if (fromStart) {
+                        launchNormalService("未检测到 su，已改用普通模式启动");
+                    } else {
+                        toast("未检测到 su（需要 Magisk / KernelSU 授权）");
+                    }
                 });
                 return;
             }
@@ -454,6 +496,18 @@ public class MainActivity extends Activity {
         // 只发 ACTION_STOP 停 AgentService 根本停不掉它 —— 以前按「停止」没反应。
         if (Prefs.rootMode(this) || cbRoot.isChecked()) {
             new Thread(() -> {
+                if (!RootManager.available()) {
+                    Prefs.setRootMode(MainActivity.this, false);
+                    WatchdogReceiver.cancel(MainActivity.this);
+                    AgentService.appendLog("[root] 未检测到 su，已清除陈旧的 Root 模式并停止");
+                    runOnUiThread(() -> {
+                        cbRoot.setChecked(false);
+                        rootAlive = 0;
+                        stopService(new Intent(MainActivity.this, AgentService.class));
+                        toast("未检测到 su，已清除 Root 模式并停止");
+                    });
+                    return;
+                }
                 String out = RootManager.stop();
                 boolean ok = out.contains("ROOT_STOP_OK") && RootManager.adoptRootStateToApp(this);
                 if (ok) {

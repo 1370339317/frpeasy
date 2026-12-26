@@ -46,6 +46,10 @@ import org.json.JSONObject;
 final class RootManager {
 
     static final String DIR = "/data/local/tmp/frpeasy-root";
+    /** Root 守护已停干净，身份已同步，可以启动普通服务。 */
+    static final String NORMAL_ROOT_RETIRED = "ROOT_RETIRED_OK";
+    /** su 不可用（root 掉了）：无法清理 Root 残留，允许降级按普通模式启动。 */
+    static final String NORMAL_NO_SU = "ROOT_NO_SU";
 
     // start/stop 串行化：两处同时调用（用户点开始 + 看门狗 + 开机广播）时，
     // 两份 kill→launch 脚本会交错执行，互相把对方刚拉起的进程杀掉。
@@ -79,6 +83,33 @@ final class RootManager {
     static boolean available() {
         String out = execSu("id");
         return out.contains("uid=0");
+    }
+
+    /**
+     * 普通模式启动前处理 Root 残留。
+     *
+     * su 可用：必须停干净 root 守护并成功同步身份，否则不能让普通服务启动
+     * （避免两个不同身份同时在线/抢占隧道）。
+     *
+     * su 不可用（Magisk/KernelSU 掉了、su 被拒）：旧的 Root 进程已经没法由 App 控制，
+     * 不能因此把普通模式也永久锁死。返回 NORMAL_NO_SU，由调用方清掉 root_mode
+     * 后降级启动普通服务。APK 的 device_id 还在，面板会按 device_id 认回同一
+     * agent_id；Root 侧文件和 boot 脚本等 su 恢复后再清理。
+     */
+    static String prepareNormal(Context ctx) {
+        synchronized (LOCK) {
+            if (!available()) {
+                return NORMAL_NO_SU;
+            }
+            String stopped = stopLocked();
+            if (!stopped.contains("ROOT_STOP_OK")) {
+                return "ROOT_STOP_FAILED: " + stopped;
+            }
+            if (!adoptRootStateToApp(ctx)) {
+                return "ROOT_ADOPT_FAILED";
+            }
+            return NORMAL_ROOT_RETIRED;
+        }
     }
 
     /** 是否已有 root 守护在运行（agent 的 comm 为 frpeasy-agent）。 */
