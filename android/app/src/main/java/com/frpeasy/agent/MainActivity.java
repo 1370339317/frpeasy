@@ -390,7 +390,9 @@ public class MainActivity extends Activity {
     }
 
     private void launchNormalService(String message) {
-        Intent svc = new Intent(this, AgentService.class).setAction(AgentService.ACTION_START);
+        // 手动点「开始」用 ACTION_RESTART：旧 agent 即使还活着也换新进程，
+        // 否则它卡在重试退避里时，用户重新打开 App 点开始也没有任何效果。
+        Intent svc = new Intent(this, AgentService.class).setAction(AgentService.ACTION_RESTART);
         if (Build.VERSION.SDK_INT >= 26) {
             startForegroundService(svc);
         } else {

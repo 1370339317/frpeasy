@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -529,6 +530,64 @@ func authBackoff(n int) time.Duration {
 	return d
 }
 
+// networkBackoff 只用于链路不可达/超时。网络恢复后必须尽快重新认领身份；
+// authBackoff 的 5 分钟上限会把一次手机熄屏断网拖成最长 5 分钟的“假死”。
+func networkBackoff(n int) time.Duration {
+	const cap = 20 * time.Second
+	if n < 1 {
+		n = 1
+	}
+	d := 2 * time.Second
+	for i := 1; i < n && d < cap; i++ {
+		d *= 2
+	}
+	if d > cap {
+		d = cap
+	}
+	return d
+}
+
+// transientNetworkError 区分「链路暂时没通」和「面板明确拒绝/协议错误」。
+// 前者要快重试，后者走指数退避，避免用错误口令把面板和日志刷满。
+func transientNetworkError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && (ne.Timeout() || ne.Temporary()) {
+		return true
+	}
+	s := strings.ToLower(err.Error())
+	for _, marker := range []string{
+		"i/o timeout",
+		"network is unreachable",
+		"no route to host",
+		"connection refused",
+		"connection reset",
+		"broken pipe",
+		"no such host",
+		"context deadline exceeded",
+		"tls handshake timeout",
+		"unexpected eof",
+		"timeout",
+	} {
+		if strings.Contains(s, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// wantForceFrpcRestart 决定是否强制重启 frpc 抢连。
+// 面板配置轮询从失败恢复，说明刚经历过一次网络中断：frpc 自身的重连退避
+// 可能已经涨到几十秒甚至两分钟，主动重启把它拉回 1 秒级。
+func wantForceFrpcRestart(cfgFRPSRunning, lastFRPSRunning, recovered bool) bool {
+	return recovered || (cfgFRPSRunning && !lastFRPSRunning)
+}
+
 func (c *Client) Run() error {
 	// 先收掉上一代可能残留的 frpc（上次被强杀时留下的孤儿）。
 	// 必须在起新 frpc 之前：否则两个 frpc 会抢同一个 proxy 名，
@@ -579,6 +638,9 @@ func (c *Client) Run() error {
 					break
 				}
 				d := authBackoff(attempt)
+				if transientNetworkError(err) {
+					d = networkBackoff(attempt)
+				}
 				log.Printf("[agent] APK 认领已有身份失败（第 %d 次，%s 后重试）: %v", attempt, d, err)
 				time.Sleep(d)
 			}
@@ -598,10 +660,13 @@ func (c *Client) Run() error {
 
 	// 凭据被面板拒绝的连续次数（见下面 unauthorized 分支的说明）。
 	authFails := 0
+	// 上一次拉配置失败，当前正在等网络/面板恢复。
+	offline := false
 
 	for {
 		cfg, err := c.fetchConfig()
 		if err != nil {
+			offline = true
 			if err.Error() == "unauthorized" {
 				// 面板拒绝了这个客户端的 agent_token。本机**无法自愈**：
 				// 重新注册要的是安装令牌，agent 手里只有 agent_token。
@@ -622,6 +687,9 @@ func (c *Client) Run() error {
 					supported, probeErr := c.probeDeviceIdentityCapability()
 					if probeErr != nil || !supported {
 						d := authBackoff(authFails)
+						if transientNetworkError(probeErr) {
+							d = networkBackoff(authFails)
+						}
 						log.Printf("[agent] APK 身份能力不可用，保留原身份（%s 后重试）: %v", d, probeErr)
 						time.Sleep(d)
 						continue
@@ -629,6 +697,9 @@ func (c *Client) Run() error {
 				}
 				if rerr := c.register(); rerr != nil {
 					d := authBackoff(authFails)
+					if transientNetworkError(rerr) {
+						d = networkBackoff(authFails)
+					}
 					log.Printf("[agent] 重新注册失败（第 %d 次，%s 后重试）: %v", authFails, d, rerr)
 					time.Sleep(d)
 					continue
@@ -641,6 +712,11 @@ func (c *Client) Run() error {
 			continue
 		}
 		authFails = 0
+		recovered := offline
+		offline = false
+		if recovered {
+			log.Println("[agent] 面板连接恢复，强制重启 frpc 抢回隧道")
+		}
 
 		// 面板请求日志（用户在面板点了「查看日志」）：只在请求 ID 变化时回传一次。
 		// 失败不记 lastLogReq —— 下一轮会重试；成功后面板会清掉请求，
@@ -653,10 +729,10 @@ func (c *Client) Run() error {
 			}
 		}
 
-		// frps 从「停止」变成「运行」时强制重启 frpc 抢连：
+		// frps 从「停止」变成「运行」，或面板配置轮询从失败恢复时，强制重启 frpc 抢连：
 		// frpc 自身的重连退避是指数增长的（实测停 60s 后要等 17s 才连回，
 		// 停更久会到 120s），强制重启能压到 1 秒级。
-		forceRestart := cfg.FRPSRunning && !c.lastFRPSRunning
+		forceRestart := wantForceFrpcRestart(cfg.FRPSRunning, c.lastFRPSRunning, recovered)
 		c.lastFRPSRunning = cfg.FRPSRunning
 		// 投递给后台 worker，立即返回：心跳不能被下载/解压阻塞（见字段说明）。
 		c.requestReconcile(*cfg, forceRestart)

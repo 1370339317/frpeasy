@@ -32,6 +32,8 @@ public class AgentService extends Service {
 
     public static final String ACTION_START = "com.frpeasy.agent.START";
     public static final String ACTION_STOP = "com.frpeasy.agent.STOP";
+    /** 用户手动点「开始」：即使旧 agent 还活着也换一个新进程，强制重建连接。 */
+    public static final String ACTION_RESTART = "com.frpeasy.agent.RESTART";
     private static final String CHANNEL = "frpeasy-agent";
     private static final int NOTIF_ID = 1001;
 
@@ -39,8 +41,9 @@ public class AgentService extends Service {
     private static final ArrayDeque<String> LOGS = new ArrayDeque<>();
     private static volatile boolean running;
 
-    private Process proc;
+    private volatile Process proc;
     private volatile boolean stopping;
+    private volatile boolean restarting;
     private static volatile boolean switchingToRoot;
 
     /** 阻止看门狗/退出重启，并等待旧 App agent 真正退出及写完 state。 */
@@ -140,8 +143,29 @@ public class AgentService extends Service {
             log("[app] 未配置面板地址或安装令牌，服务不会启动");
             return START_STICKY;
         }
+        boolean restart = intent != null && ACTION_RESTART.equals(intent.getAction());
+        if (restarting) {
+            return START_STICKY;
+        }
         if (proc == null) {
             startAgent(p);
+        } else if (restart) {
+            // 旧 agent 可能还在重试退避里。用户重新打开 App 并点「开始」时，
+            // 必须给一个全新进程，而不是因为 proc != null 就当没听见。
+            restarting = true;
+            log("[app] 用户点击开始：强制重启 agent，重建到面板的连接");
+            new Thread(() -> {
+                try {
+                    stopAgent();
+                    Prefs latest = Prefs.load(this);
+                    if (!stopping && !switchingToRoot && !Prefs.rootMode(this)
+                            && !latest.server.isEmpty() && !latest.token.isEmpty()) {
+                        startAgent(latest);
+                    }
+                } finally {
+                    restarting = false;
+                }
+            }, "agent-restart").start();
         }
         return START_STICKY;
     }
@@ -275,6 +299,11 @@ public class AgentService extends Service {
         } catch (InterruptedException ignored) {
             return;
         }
+        // 手动重启会把 proc 换成新进程；stopAgent() 会把它置空。
+        // 不是当前 proc 就说明已经被替换/主动收走，不能再把新进程的状态清掉或重复拉起。
+        if (proc != cur) {
+            return;
+        }
         proc = null;
         running = false;
         if (stopping) {
@@ -287,7 +316,7 @@ public class AgentService extends Service {
         } catch (InterruptedException ignored) {
             return;
         }
-        if (!stopping && !switchingToRoot && !Prefs.rootMode(this)) {
+        if (!stopping && !switchingToRoot && !Prefs.rootMode(this) && proc == null && !restarting) {
             Prefs latest = Prefs.load(this);
             startAgent(latest.server.isEmpty() ? initial : latest);
         }

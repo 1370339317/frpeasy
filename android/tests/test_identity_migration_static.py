@@ -158,6 +158,32 @@ class IdentityMigrationStaticTest(unittest.TestCase):
         self.assertIn("*[!0-9]*|'') rm -rf $LOCK", body,
                       "empty/non-numeric run.lock must be removed instead of exiting forever")
 
+    def test_manual_start_forces_fresh_agent_process(self):
+        launch = method(source("MainActivity.java"),
+                        r"private\s+void\s+launchNormalService\s*\(\s*String\s+\w+\s*\)")
+        self.assertIn("AgentService.ACTION_RESTART", launch,
+                      "手动点开始必须用 RESTART，不能因旧进程还活着就当没听见")
+        svc = source("AgentService.java")
+        self.assertIn("ACTION_RESTART", svc)
+        on = method(svc, r"public\s+int\s+onStartCommand\s*\(")
+        restart = on.find("ACTION_RESTART.equals")
+        stop = on.find("stopAgent()", restart)
+        start = on.find("startAgent(", stop)
+        self.assertTrue(0 <= restart < stop < start,
+                        "手动开始必须 stopAgent -> startAgent 重建进程")
+        self.assertRegex(on[restart:stop], r"new\s+Thread\(",
+                         "停旧进程可能等待，不能在主线程阻塞")
+        self.assertIn("if (restarting)", on)
+        self.assertRegex(svc, r"private\s+volatile\s+Process\s+proc",
+                         "proc 必须 volatile，后台 supervise 才能看到手动替换")
+        sup = method(svc, r"private\s+void\s+supervise\s*\(")
+        wait = sup.find("cur.waitFor()")
+        guard = sup.find("proc != cur", wait)
+        self.assertGreater(guard, wait,
+                           "旧 supervise 线程不能覆盖手动重启后的新进程")
+        self.assertIn("proc == null", sup[guard:],
+                      "退出重启前还要确认没有另一个 agent 进程")
+
     def test_root_mode_keeps_system_managed_watchdog(self):
         body = method(source("MainActivity.java"),
                       r"private\s+void\s+applyRootMode\s*\(\s*final\s+boolean\s+\w+\s*\)")
